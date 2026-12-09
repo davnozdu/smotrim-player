@@ -62,6 +62,16 @@ class S {
     'Загрузка программы…',
     'Завантаження програми…',
   );
+  String get archiveAvailable => _t(
+    'Archive available',
+    'Архив доступен',
+    'Архів доступний',
+  );
+  String archiveAvailableDays(int d) => _t(
+    'Archive available: $d days',
+    'Архив доступен: $d суток',
+    'Архів доступний: $d діб',
+  );
   String get noOtherAudio => _t(
     'This stream has a single audio track',
     'В этом потоке одна аудиодорожка',

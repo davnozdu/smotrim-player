@@ -1008,9 +1008,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       builder: (ctx) => _ArchiveSheet(
         load: _loadPrograms,
         stamp: _stamp,
-        // Known-missing archive: the list is still useful (what was on), but the
-        // sheet says why nothing can be rewound, instead of failing on tap.
-        archiveMissing: _archiveOk == false || !_ch.hasCatchup,
+        // Known archive state: the sheet states it outright, so "есть архив" is
+        // visible and not just the absence of a warning.
+        hasArchive: _archiveOk,
+        archiveDays: _ch.catchupDays,
         onLive: () {
           Navigator.of(ctx).pop();
           _playLive();
@@ -1758,13 +1759,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 class _ArchiveSheet extends StatefulWidget {
   final Future<List<EpgProgram>> Function() load;
   final String Function(DateTime) stamp;
-  final bool archiveMissing;
+  // null = the provider has not been asked yet: the sheet says nothing.
+  final bool? hasArchive;
+  final int? archiveDays;
   final VoidCallback onLive;
   final void Function(EpgProgram) onPick;
   const _ArchiveSheet({
     required this.load,
     required this.stamp,
-    required this.archiveMissing,
+    required this.hasArchive,
+    required this.archiveDays,
     required this.onLive,
     required this.onPick,
   });
@@ -1816,32 +1820,42 @@ class _ArchiveSheetState extends State<_ArchiveSheet> {
               onTap: widget.onLive,
             ),
             const Divider(height: 1, color: Colors.white24),
-            if (widget.archiveMissing)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.info_outline,
-                      size: 16,
-                      color: Colors.white54,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        S.of(context).noArchiveForChannel,
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+            if (widget.hasArchive != null) _statusLine(),
             Expanded(child: _buildBody()),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _statusLine() {
+    final ok = widget.hasArchive == true;
+    final days = widget.archiveDays;
+    final label = ok
+        ? (days != null && days > 0
+              ? S.of(context).archiveAvailableDays(days)
+              : S.of(context).archiveAvailable)
+        : S.of(context).noArchiveForChannel;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Row(
+        children: [
+          Icon(
+            ok ? Icons.check_circle_outline : Icons.info_outline,
+            size: 16,
+            color: ok ? Colors.greenAccent : Colors.white54,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: ok ? Colors.greenAccent : Colors.white54,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

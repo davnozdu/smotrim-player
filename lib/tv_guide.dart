@@ -588,7 +588,14 @@ class _TvGuideState extends State<TvGuide> {
         alignment: Alignment.centerLeft,
         child: Row(
           children: [
-            if (ArchiveStatus.isKnownNoArchive(row.channel))
+            // Archive state, once the provider has been asked: a small clock when
+            // the channel has one, a crossed calendar when it does not.
+            if (ArchiveStatus.cached(row.channel) == true)
+              const Padding(
+                padding: EdgeInsets.only(right: 6),
+                child: Icon(Icons.history, size: 14, color: Colors.white30),
+              )
+            else if (ArchiveStatus.isKnownNoArchive(row.channel))
               const Padding(
                 padding: EdgeInsets.only(right: 6),
                 child: Icon(
