@@ -317,15 +317,24 @@ class _TvGuideState extends State<TvGuide> {
   void _openFocused() {
     final row = _curRow;
     if (row == null) return;
-    final now = epgNow();
     // Channels with no EPG (or no programme at the cursor) just play live.
     if (_col < 0 || _col >= row.programs.length) {
       _play(row.channel, null);
       return;
     }
-    final p = row.programs[_col];
+    _openProgram(row, _col);
+  }
+
+  // Plays the programme at [index]: live when it is on air, from the archive
+  // when it is in the past and the provider keeps one, with a message when it
+  // does not. Shared by the D-pad OK and by tapping a block, so the guide also
+  // works on phones and tablets.
+  void _openProgram(_GuideRow row, int index) {
+    if (index < 0 || index >= row.programs.length) return;
+    final p = row.programs[index];
+    final now = epgNow();
     if (p.start.isAfter(now)) return; // future programme — nothing to play yet
-    final isLive = !p.start.isAfter(now) && p.stop.isAfter(now);
+    final isLive = p.stop.isAfter(now);
     // A past programme on a channel the provider keeps no archive for would
     // open an empty stream — play it live instead of showing a black screen.
     final archive = !isLive && row.channel.hasCatchup;
@@ -446,7 +455,6 @@ class _TvGuideState extends State<TvGuide> {
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             controller: _h,
-            physics: const NeverScrollableScrollPhysics(),
             child: SizedBox(
               width: _totalWidth,
               child: Column(
@@ -457,7 +465,6 @@ class _TvGuideState extends State<TvGuide> {
                       children: [
                         ListView.builder(
                           controller: _vBody,
-                          physics: const NeverScrollableScrollPhysics(),
                           itemCount: _items.length,
                           itemExtent: rowHeight,
                           itemBuilder: (_, i) => _bodyCell(i),
@@ -499,29 +506,35 @@ class _TvGuideState extends State<TvGuide> {
       );
     }
     final focused = _navRows.isNotEmpty && i == _navRows[_sel];
-    return Container(
-      decoration: BoxDecoration(
-        // Bright, clearly visible highlight for the focused channel.
-        color: focused ? Colors.blue.shade600 : Colors.transparent,
-        border: Border(
-          bottom: const BorderSide(color: Colors.white10),
-          right: const BorderSide(color: Colors.white24),
-          left: focused
-              ? const BorderSide(color: Colors.yellowAccent, width: 4)
-              : BorderSide.none,
+    final row = (item as _RowItem).row;
+    return GestureDetector(
+      // Tap the channel name = watch it live (touch layouts).
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _play(row.channel, null),
+      child: Container(
+        decoration: BoxDecoration(
+          // Bright, clearly visible highlight for the focused channel.
+          color: focused ? Colors.blue.shade600 : Colors.transparent,
+          border: Border(
+            bottom: const BorderSide(color: Colors.white10),
+            right: const BorderSide(color: Colors.white24),
+            left: focused
+                ? const BorderSide(color: Colors.yellowAccent, width: 4)
+                : BorderSide.none,
+          ),
         ),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      alignment: Alignment.centerLeft,
-      child: Text(
-        (item as _RowItem).row.channel.name,
-        style: TextStyle(
-          color: Colors.white,
-          fontSize: 13,
-          fontWeight: focused ? FontWeight.bold : FontWeight.normal,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        alignment: Alignment.centerLeft,
+        child: Text(
+          row.channel.name,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 13,
+            fontWeight: focused ? FontWeight.bold : FontWeight.normal,
+          ),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
         ),
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
       ),
     );
   }
@@ -562,22 +575,26 @@ class _TvGuideState extends State<TvGuide> {
           top: 3,
           bottom: 3,
           width: width,
-          child: Container(
-            decoration: BoxDecoration(
-              color: focused ? Colors.blue : Colors.white10,
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(
-                color: focused ? Colors.white : Colors.white24,
-                width: focused ? 2 : 1,
+          child: GestureDetector(
+            // Tap = play, so the grid is usable without a D-pad.
+            onTap: () => _openProgram(row, j),
+            child: Container(
+              decoration: BoxDecoration(
+                color: focused ? Colors.blue : Colors.white10,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: focused ? Colors.white : Colors.white24,
+                  width: focused ? 2 : 1,
+                ),
               ),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            alignment: Alignment.centerLeft,
-            child: Text(
-              p.title.isEmpty ? "—" : p.title,
-              style: const TextStyle(color: Colors.white, fontSize: 12),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              alignment: Alignment.centerLeft,
+              child: Text(
+                p.title.isEmpty ? "—" : p.title,
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ),
         ),

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/models/view_type.dart';
 import 'package:open_tv/settings_view.dart';
+import 'package:open_tv/tv_guide.dart';
 
 class BottomNav extends StatefulWidget {
   final Function(ViewType) updateViewMode;
@@ -25,7 +26,10 @@ class _BottomNavState extends State<BottomNav> {
   void initState() {
     super.initState();
     setState(() {
-      _selectedIndex = widget.startingView.index;
+      // Settings is a pushed screen now, so it has no tab of its own; a caller
+      // that starts on it (rare) lands on the first tab instead of the guide.
+      final view = widget.startingView;
+      _selectedIndex = view == ViewType.settings ? 0 : view.index;
     });
   }
 
@@ -34,8 +38,22 @@ class _BottomNavState extends State<BottomNav> {
     super.dispose();
   }
 
+  // Guide and Settings are pushed screens, not view filters, so their tabs do
+  // not correspond to a ViewType entry.
+  static const int _guideIndex = 4;
+  static const int _settingsIndex = 5;
+
   void onBarTapped(int index) {
-    if (widget.blockSettings && index == ViewType.settings.index) {
+    if (index == _guideIndex) {
+      // The guide is reachable on touch layouts too: it used to exist only in
+      // the TV menu, so on a phone or tablet there was simply no way to open
+      // the programme at all.
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const TvGuide()),
+      );
+      return;
+    }
+    if (widget.blockSettings && index == _settingsIndex) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(S.of(context).settingsDisabledRefreshing),
@@ -46,7 +64,7 @@ class _BottomNavState extends State<BottomNav> {
     setState(() {
       _selectedIndex = index;
     });
-    if (_selectedIndex == ViewType.settings.index) {
+    if (_selectedIndex == _settingsIndex) {
       Navigator.pushAndRemoveUntil(
         context,
         PageRouteBuilder(
@@ -92,6 +110,10 @@ class _BottomNavState extends State<BottomNav> {
           NavigationDestination(
             icon: const Icon(Icons.history),
             label: S.of(context).history,
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.grid_view),
+            label: S.of(context).guide,
           ),
           NavigationDestination(
             icon: const Icon(Icons.settings),
