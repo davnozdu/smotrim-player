@@ -34,6 +34,7 @@ const autostartCategoryNameProp = "autostartCategoryName";
 const hotelModeProp = "hotelMode";
 const hotelPinProp = "hotelPin";
 const hideIdProp = "hideId";
+const appLangProp = "appLang";
 
 class SettingsService {
   static Future<Settings> getSettings() async {
@@ -144,6 +145,8 @@ class SettingsService {
     }
     final hpin = settingsMap[hotelPinProp];
     if (hpin != null && hpin.isNotEmpty) settings.hotelPin = hpin;
+    final lang = settingsMap[appLangProp];
+    if (lang != null && lang.isNotEmpty) settings.appLang = lang;
     var hideId = settingsMap[hideIdProp];
     if (hideId != null) {
       settings.hideId = int.parse(hideId) == 1;
@@ -197,6 +200,7 @@ class SettingsService {
     settingsMap[hotelModeProp] = (settings.hotelMode ? 1 : 0).toString();
     settingsMap[hotelPinProp] = settings.hotelPin ?? '';
     settingsMap[hideIdProp] = (settings.hideId ? 1 : 0).toString();
+    settingsMap[appLangProp] = settings.appLang;
     await Sql.updateSettings(settingsMap);
   }
 }

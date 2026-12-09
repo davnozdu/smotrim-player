@@ -62,6 +62,9 @@ class S {
     'Загрузка программы…',
     'Завантаження програми…',
   );
+  String get language => _t('Language', 'Язык', 'Мова');
+  String get languageSystem =>
+      _t('System language', 'Как в системе', 'Як у системі');
   String get archiveAvailable => _t(
     'Archive available',
     'Архив доступен',

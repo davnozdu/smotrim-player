@@ -25,6 +25,7 @@ import 'package:open_tv/models/source_type.dart';
 import 'package:open_tv/models/view_type.dart';
 import 'package:open_tv/backend/updater.dart';
 import 'package:open_tv/error.dart';
+import 'package:open_tv/l10n/app_lang.dart';
 import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/main.dart';
 import 'package:open_tv/pin_keypad.dart';
@@ -341,6 +342,54 @@ class _SettingsState extends State<SettingsView> {
     );
   }
 
+  static String _langLabel(String lang) {
+    switch (lang) {
+      case 'ru':
+        return 'Русский';
+      case 'uk':
+        return 'Українська';
+      case 'en':
+        return 'English';
+      default:
+        return '';
+    }
+  }
+
+  Future<void> _showLanguageDialog(BuildContext context) async {
+    final s = S.of(context);
+    const options = <String>['system', 'ru', 'uk', 'en'];
+    final picked = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) => SimpleDialog(
+        title: Text(s.language),
+        children: [
+          for (final code in options)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(ctx).pop(code),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 28,
+                    child: settings.appLang == code
+                        ? const Icon(Icons.check, size: 18)
+                        : null,
+                  ),
+                  Text(
+                    code == 'system' ? s.languageSystem : _langLabel(code),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    setState(() => settings.appLang = picked);
+    appLang.value = picked;
+    await updateSettings();
+  }
+
   Future<void> _showBufferDialog(BuildContext context) async {
     final loc = S.of(context);
     const options = [0, 5, 15, 30, 60];
@@ -643,6 +692,16 @@ class _SettingsState extends State<SettingsView> {
                       MyApp.navigatorKey,
                       manual: true,
                     ),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.translate),
+                    title: Text(s.language),
+                    subtitle: Text(
+                      settings.appLang == 'system'
+                          ? s.languageSystem
+                          : _langLabel(settings.appLang),
+                    ),
+                    onTap: () async => await _showLanguageDialog(context),
                   ),
                   ListTile(
                     title: Text(s.defaultView),

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:form_builder_validators/form_builder_validators.dart';
+import 'package:open_tv/l10n/app_lang.dart';
 import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/settings_service.dart';
@@ -30,6 +31,7 @@ Future<void> main() async {
   final settings = await SettingsService.getSettings();
   final hasTouchScreen = await Utils.hasTouchScreen();
   final isTV = await DeviceDetector.isTV();
+  appLang.value = settings.appLang;
   runApp(
     MyApp(
       skipSetup: hasSources,
@@ -73,9 +75,19 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Language is switchable at runtime (settings → Language): 'system' follows
+    // the device, the rest pins the interface regardless of the Android locale.
+    return ValueListenableBuilder<String>(
+      valueListenable: appLang,
+      builder: (context, lang, _) => _buildApp(context, localeFor(lang)),
+    );
+  }
+
+  Widget _buildApp(BuildContext context, Locale? locale) {
     return MaterialApp(
       title: 'Smotrim CZ Player',
       navigatorKey: navigatorKey,
+      locale: locale,
       supportedLocales: S.supportedLocales,
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,

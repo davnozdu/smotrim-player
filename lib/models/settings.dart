@@ -42,6 +42,10 @@ class Settings {
   String? hotelPin;
   // Hide the subscriber ID shown in the corner of the home screen.
   bool hideId;
+  // Interface language: 'system' follows the device, otherwise 'ru'/'uk'/'en'.
+  // Boxes are often shipped with the wrong Android locale, and then the whole
+  // UI (not just the guide) comes out in a language the client cannot read.
+  String appLang;
   Settings({
     this.defaultView = ViewType.all,
     this.refreshOnStart = false,
@@ -70,6 +74,7 @@ class Settings {
     this.hotelMode = false,
     this.hotelPin,
     this.hideId = false,
+    this.appLang = 'system',
   })  : hiddenCategories = hiddenCategories ?? <String>{},
         categoryPins = categoryPins ?? <String, String>{};
 
