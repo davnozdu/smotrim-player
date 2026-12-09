@@ -662,6 +662,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       case BetterPlayerEventType.finished:
         if (!_archiveMode) _onDisconnect();
         break;
+      // Tracks are reported only after the stream is prepared; rebuild so the
+      // audio-track button (shown for streams with a choice) appears then.
+      case BetterPlayerEventType.initialized:
+      case BetterPlayerEventType.changedTrack:
+        if (mounted) setState(() {});
+        break;
       default:
         break;
     }
@@ -1008,7 +1014,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _isFav ? Icons.favorite : Icons.favorite_border,
       _toggleFavorite,
     ),
-    _ControlAction(Icons.audiotrack, _openAudioModal),
+    // Audio-track picker: only when the stream actually offers a choice. Most
+    // live channels carry a single rendition and ExoPlayer reports no ASMS
+    // tracks at all, so the button used to open nothing — a dead icon that read
+    // as "the player ignores me". Hidden now, and the tap is answered anyway if
+    // a stream changes under it (see _openAudioModal).
+    if ((_controller?.betterPlayerAsmsAudioTracks?.length ?? 0) > 1)
+      _ControlAction(Icons.audiotrack, _openAudioModal),
     _ControlAction(Icons.aspect_ratio, _cycleAspect),
     // Only when the provider actually keeps an archive for this channel:
     // asking a channel with tvg-rec="0" for catchup returns an empty playlist.
@@ -1137,7 +1149,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   Future<void> _openAudioModal() async {
     final tracks = _controller?.betterPlayerAsmsAudioTracks ?? [];
-    if (tracks.isEmpty) return;
+    // One rendition (or tracks not reported yet): answer the tap instead of
+    // returning silently, which looked like a broken button.
+    if (tracks.length < 2) {
+      _toast(S.of(context).noOtherAudio);
+      return;
+    }
     await showDialog(
       context: context,
       barrierDismissible: true,
@@ -1229,7 +1246,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (k == LogicalKeyboardKey.select ||
         k == LogicalKeyboardKey.enter ||
         k == LogicalKeyboardKey.mediaPlayPause) {
-      controls[_focusedIndex].onTap();
+      controls[_focusedIndex.clamp(0, controls.length - 1)].onTap();
       _resetHideTimer();
       return KeyEventResult.handled;
     }

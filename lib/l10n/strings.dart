@@ -57,6 +57,11 @@ class S {
     'У цього каналу немає архіву — увімкнено ефір',
   );
   String get selectAudio => _t('Select audio', 'Выбор аудио', 'Вибір аудіо');
+  String get noOtherAudio => _t(
+    'This stream has a single audio track',
+    'В этом потоке одна аудиодорожка',
+    'У цьому потоці одна аудіодоріжка',
+  );
   String programLeft(int min) => _t(
     '$min min left',
     'осталось $min мин',
