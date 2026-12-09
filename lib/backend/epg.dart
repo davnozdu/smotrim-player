@@ -9,10 +9,17 @@ import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/memory.dart';
 import 'package:path_provider/path_provider.dart';
 
-/// Default EPG with a week of past programmes (gzipped) — used for the archive
+/// Full EPG with a week of past programmes (gzipped) — used for the archive
 /// list. Logos stay on epg.one (better name coverage); this one is only pulled
-/// on demand when opening the archive menu.
-const archiveEpgUrl = 'https://iptvx.one/epg/epg_lite.xml.gz';
+/// on demand when the archive menu is opened.
+///
+/// epg.one publishes two feeds under the same name: the bare `.xml` is the
+/// "current day" file (63 k programmes, ~15 h back, ~10 h forward), while the
+/// gzipped one is the full week (690 k programmes, 7–8 days back, 4 days
+/// forward). The archive list is only as deep as this file, so the week feed is
+/// what the extended-archive setting must point at — iptvx.one's public
+/// `epg_lite.xml.gz` is the free EPGX tier and carries no past at all.
+const archiveEpgUrl = 'http://epg.one/epg.xml.gz';
 
 /// Programme times are shown in the viewer's timezone (by default the one the
 /// device is set to), so the guide and the archive match the clock on the wall.

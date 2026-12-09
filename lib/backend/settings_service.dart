@@ -18,6 +18,8 @@ const fillLogosFromEpgProp = "fillLogosFromEpg";
 const epgUrlProp = "epgUrl";
 const bufferSecondsProp = "bufferSeconds";
 const extendedArchiveProp = "extendedArchive";
+// Marks that this install has already been moved onto the week EPG feed.
+const epgWeekMigratedProp = "epgWeekMigrated";
 const epgTimezoneProp = "epgTimezone";
 const hiddenCategoriesProp = "hiddenCategories";
 const categoryPinsProp = "categoryPins";
@@ -84,6 +86,15 @@ class SettingsService {
     }
     if (extArchive != null) {
       settings.extendedArchive = int.parse(extArchive) == 1;
+    }
+    // One-time move onto the week feed. Until now "extended archive" pointed at
+    // a public feed with no past, so it shipped off and turned on made history
+    // *shorter*; every install that predates this build is switched on once and
+    // marked, so a later manual switch-off stays put.
+    if (settingsMap[epgWeekMigratedProp] == null) {
+      settings.extendedArchive = true;
+      await Sql.setSetting(extendedArchiveProp, '1');
+      await Sql.setSetting(epgWeekMigratedProp, '1');
     }
     settings.epgTimezone = epgTimezoneFromName(tz);
     // Publish it so epgLocal() — called from widgets that never see Settings —

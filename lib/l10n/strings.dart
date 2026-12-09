@@ -132,9 +132,9 @@ class S {
     'Розширений архів (7 днів)',
   );
   String get extendedArchiveSub => _t(
-    'More history via iptvx.one — slower first open (default: 1 day)',
-    'Больше истории через iptvx.one — первое открытие дольше (по умолчанию 1 день)',
-    'Більше історії через iptvx.one — перше відкриття довше (за замовчуванням 1 день)',
+    'A week of history via epg.one — first open is slower',
+    'Неделя истории через epg.one — первое открытие дольше',
+    'Тиждень історії через epg.one — перше відкриття довше',
   );
   String get epgTimezone => _t(
     'Guide timezone',

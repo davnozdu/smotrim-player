@@ -53,7 +53,9 @@ class Settings {
     this.fillLogosFromEpg = true,
     this.epgUrl = 'http://epg.one/epg.xml',
     this.bufferSeconds = 0, // 0 = Auto (adaptive buffer)
-    this.extendedArchive = false, // false = 1-day (epg.one), true = 7-day (iptvx)
+    // true = the full week feed (7-day archive list, slower first open),
+    // false = the same-day feed (fast, ~1 day of history).
+    this.extendedArchive = true,
     this.epgTimezone = EpgTimezone.auto,
     Set<String>? hiddenCategories,
     Map<String, String>? categoryPins,
