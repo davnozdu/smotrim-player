@@ -335,9 +335,25 @@ void _storeGuide(String key, Map<String, List<EpgProgram>> guide) {
 }
 
 Future<File> _guideCacheFile(String key) async {
-  final dir = await getTemporaryDirectory();
+  // Application support, not the temp dir: Android clears caches whenever it
+  // feels short on space, and re-downloading 40 MB of EPG because of that is
+  // exactly the wait this cache exists to prevent.
+  Directory dir;
+  try {
+    dir = await getApplicationSupportDirectory();
+  } catch (_) {
+    dir = await getTemporaryDirectory();
+  }
   // v2: keys carry matching tiers — a guide cached by an older build has none.
   return File('${dir.path}/epg_guide_v2_${key.hashCode}.json');
+}
+
+// A cached guide plus how long ago it was written, so the caller can serve an
+// old copy at once and refresh it in the background.
+class _DiskGuide {
+  final Map<String, List<EpgProgram>> guide;
+  final Duration age;
+  const _DiskGuide(this.guide, this.age);
 }
 
 /// Returns programmes for every channel (normalized name -> programmes in a
@@ -396,36 +412,65 @@ Future<Map<String, List<EpgProgram>>> _loadGuide(
   String key,
   Set<String> scope,
 ) async {
-  // 2) Recent on-disk copy (decoded in a background isolate).
-  final fromDisk = await _readGuideDisk(key);
-  if (fromDisk != null) {
-    _storeGuide(key, fromDisk);
+  // 2) On-disk copy from a previous run. Served at once, whatever its age —
+  //    an older copy still describes the week — and refreshed behind the
+  //    scenes when it has gone stale, so nobody waits for a 40 MB download
+  //    plus a full parse just to look at the grid.
+  final disk = await _readGuideDiskWithAge(key);
+  if (disk != null) {
+    _storeGuide(key, disk.guide);
     // Serving from disk skips the download that normally measures the clock —
     // and a box that just booted with a wrong clock is exactly the case where
     // the cache is freshest. Probe separately, without blocking the guide.
     unawaited(_probeClockSkew(url));
-    return fromDisk;
+    if (disk.age > _guideDiskTtl) unawaited(_refreshGuide(url, key, scope));
+    return disk.guide;
   }
-  // 3) Download + parse + persist — all inside the isolate.
+  // 3) Nothing cached: download + parse + persist — all inside the isolate.
+  final data = await _downloadGuide(url, key, scope);
+  if (data == null) {
+    // No usable connection. A guide from yesterday is still right about what
+    // is on today (the feed covers 36 h ahead) — far better than a blank grid
+    // on a flaky line. It goes into memory like a fresh one, so the download
+    // is retried once the memory TTL runs out instead of on every screen.
+    final stale = await _readGuideDisk(key, maxAge: _guideStaleTtl);
+    if (stale == null) throw Exception('EPG unavailable');
+    _storeGuide(key, stale);
+    return stale;
+  }
+  return _applyFresh(key, data);
+}
+
+// Download + parse in an isolate; null when the network (or the feed) failed.
+Future<Map<String, dynamic>?> _downloadGuide(
+  String url,
+  String key,
+  Set<String> scope,
+) async {
   final cachePath = (await _guideCacheFile(key)).path;
-  final Map<String, dynamic> data;
   try {
-    data = await compute(_parseAllPrograms, {
+    return await compute(_parseAllPrograms, {
       'url': url,
       'cache': cachePath,
       'pastHours': _pastWindowFor(url).inHours,
       'names': scope.toList(),
     });
   } catch (_) {
-    // No usable connection. A guide from yesterday is still right about what
-    // is on today (the feed covers 36 h ahead) — far better than a blank grid
-    // on a flaky line. It goes into memory like a fresh one, so the download
-    // is retried once the memory TTL runs out instead of on every screen.
-    final stale = await _readGuideDisk(key, maxAge: _guideStaleTtl);
-    if (stale == null) rethrow;
-    _storeGuide(key, stale);
-    return stale;
+    return null;
   }
+}
+
+// Background refresh of a stale on-disk guide. Never throws: the caller already
+// has a usable copy on screen.
+Future<void> _refreshGuide(String url, String key, Set<String> scope) async {
+  final data = await _downloadGuide(url, key, scope);
+  if (data == null) return;
+  _applyFresh(key, data);
+}
+
+// Turns a parsed feed into the name -> programmes map, updates the measured
+// clock skew and stores the result in memory.
+Map<String, List<EpgProgram>> _applyFresh(String key, Map<String, dynamic> data) {
   // Only a fresh response carries a server clock to compare against; a guide
   // restored from disk leaves the last measured skew alone.
   final skew = Duration(milliseconds: (data['skew'] as int?) ?? 0);
@@ -551,15 +596,21 @@ Future<Map<String, List<EpgProgram>>?> _readGuideDisk(
   String key, {
   Duration maxAge = _guideDiskTtl,
 }) async {
+  final d = await _readGuideDiskWithAge(key);
+  if (d == null || d.age > maxAge) return null;
+  return d.guide;
+}
+
+// Reads the on-disk guide and reports its age (decoding happens in an isolate).
+Future<_DiskGuide?> _readGuideDiskWithAge(String key) async {
   try {
     final f = await _guideCacheFile(key);
     if (!await f.exists()) return null;
-    if (DateTime.now().difference(await f.lastModified()) > maxAge) {
-      return null;
-    }
+    final age = DateTime.now().difference(await f.lastModified());
+    if (age > _guideStaleTtl) return null;
     final raw = await compute(_decodeGuideFile, f.path);
     if (raw == null) return null;
-    return _buildGuide(raw);
+    return _DiskGuide(_buildGuide(raw), age);
   } catch (_) {
     return null;
   }
@@ -669,7 +720,12 @@ Future<Map<String, dynamic>> _parseAllPrograms(Map<String, dynamic> args) async 
     // response, and a stale one would be worse than none.
     if (cachePath != null) {
       try {
-        File(cachePath).writeAsStringSync(jsonEncode(out));
+        final tmp = File('$cachePath.tmp');
+        tmp.parent.createSync(recursive: true);
+        tmp.writeAsStringSync(jsonEncode(out), flush: true);
+        // Rename is atomic: a box killed mid-write must not leave a truncated
+        // cache that decodes to nothing and costs another 40 MB download.
+        tmp.renameSync(cachePath);
       } catch (_) {}
     }
     out['skew'] = skewMs;

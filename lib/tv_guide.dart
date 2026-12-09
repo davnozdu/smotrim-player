@@ -151,42 +151,66 @@ class _TvGuideState extends State<TvGuide> {
       final epgUrl = _settings.extendedArchive
           ? archiveEpgUrl
           : _settings.epgUrl.trim();
+      // Whatever is already parsed (this session's memory, or the copy the
+      // previous run left on disk) goes up first — a week-deep guide is tens of
+      // megabytes to fetch and parse, and the grid must not wait for that.
+      final warm = await fetchAllPrograms(epgUrl, cachedOnly: true);
+      if (warm.isNotEmpty) _applyGuide(warm, channels);
+      // Then the shared fetch: it returns the disk copy when one exists and
+      // refreshes a stale one in the background, so this is usually instant too.
       final programsByName = await fetchAllPrograms(epgUrl);
-      // The EPG fetch is also what measures the device's clock error, so
-      // re-align the window now that it is known — on a box with a bad clock
-      // the window built in initState would be off by that much.
-      _computeWindow();
-      final rows = <_GuideRow>[];
-      for (final c in channels) {
-        // Skip channels in hidden or PIN-locked (parental) categories — the
-        // Guide has no per-row unlock, so locked content stays out of it.
-        if (_settings.hiddenCategories.contains(c.group)) continue;
-        if (_settings.categoryPins[c.group]?.isNotEmpty ?? false) continue;
-        // Keep only what the grid can actually show. With the extended archive
-        // the guide holds a week of past programmes per channel; without this
-        // every row would build ~150 off-screen blocks at negative offsets.
-        final progs = epgProgramsFor(programsByName, c.name)
-            .where(
-              (p) =>
-                  p.stop.isAfter(_windowStart) && p.start.isBefore(_windowEnd),
-            )
-            .toList();
-        rows.add(_GuideRow(c, progs));
-      }
-      rows.sort((a, b) {
-        final g = (a.channel.group ?? '').compareTo(b.channel.group ?? '');
-        return g != 0 ? g : a.channel.name.compareTo(b.channel.name);
-      });
-      if (mounted) {
-        setState(() {
-          _allRows = rows;
-          _buildItems("");
-          _loading = false;
-          _focusInitial();
-        });
-      }
+      _applyGuide(programsByName, channels);
     }, context);
     if (mounted && _loading) setState(() => _loading = false);
+  }
+
+  // Builds the rows for [channels] from a guide and swaps them in. Called once
+  // with the cached guide and once more when the fresh one arrives; focus and
+  // the search box survive the second call.
+  void _applyGuide(
+    Map<String, List<EpgProgram>> programsByName,
+    List<Channel> channels,
+  ) {
+    if (!mounted) return;
+    // The EPG fetch is also what measures the device's clock error, so
+    // re-align the window now that it is known — on a box with a bad clock
+    // the window built in initState would be off by that much.
+    _computeWindow();
+    final rows = <_GuideRow>[];
+    for (final c in channels) {
+      // Skip channels in hidden or PIN-locked (parental) categories — the
+      // Guide has no per-row unlock, so locked content stays out of it.
+      if (_settings.hiddenCategories.contains(c.group)) continue;
+      if (_settings.categoryPins[c.group]?.isNotEmpty ?? false) continue;
+      // Keep only what the grid can actually show. With the extended archive
+      // the guide holds a week of past programmes per channel; without this
+      // every row would build ~150 off-screen blocks at negative offsets.
+      final progs = epgProgramsFor(programsByName, c.name)
+          .where(
+            (p) => p.stop.isAfter(_windowStart) && p.start.isBefore(_windowEnd),
+          )
+          .toList();
+      rows.add(_GuideRow(c, progs));
+    }
+    rows.sort((a, b) {
+      final g = (a.channel.group ?? '').compareTo(b.channel.group ?? '');
+      return g != 0 ? g : a.channel.name.compareTo(b.channel.name);
+    });
+    final firstPaint = _loading;
+    // A refresh must not yank the cursor back to the top while the user is
+    // browsing: remember the row/column and put them back afterwards.
+    final prevSel = _sel;
+    final prevCol = _col;
+    setState(() {
+      _allRows = rows;
+      _buildItems(_searchCtrl.text);
+      if (!firstPaint && _navRows.isNotEmpty) {
+        _sel = prevSel.clamp(0, _navRows.length - 1);
+        _col = prevCol;
+      }
+      _loading = false;
+    });
+    if (firstPaint) _focusInitial();
   }
 
   void _buildItems(String query) {
