@@ -1,3 +1,5 @@
+import 'dart:ui' show Locale;
+
 import 'package:flutter/foundation.dart';
 
 /// Interface language the user picked: 'system' (follow Android) or 'ru'/'uk'/'en'.
