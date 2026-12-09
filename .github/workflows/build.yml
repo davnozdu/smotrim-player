@@ -66,6 +66,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ github.ref_name }} — исправлены ошибки
           files: out/*.apk
           # Client-facing notes: plain wording, no internals.
           body: |
