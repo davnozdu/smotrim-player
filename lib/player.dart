@@ -975,6 +975,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         },
         onPick: (p) {
           Navigator.of(ctx).pop();
+          // No provider archive on this channel: the list is still worth
+          // showing (what was on), but there is nothing to rewind to.
+          if (!_ch.hasCatchup) {
+            _toast(S.of(context).noArchiveForChannel);
+            return;
+          }
           _playArchive(p);
         },
       ),
@@ -1022,10 +1028,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if ((_controller?.betterPlayerAsmsAudioTracks?.length ?? 0) > 1)
       _ControlAction(Icons.audiotrack, _openAudioModal),
     _ControlAction(Icons.aspect_ratio, _cycleAspect),
-    // Only when the provider actually keeps an archive for this channel:
-    // asking a channel with tvg-rec="0" for catchup returns an empty playlist.
-    if (_isLive && _ch.hasCatchup)
-      _ControlAction(Icons.history, _openArchiveMenu),
+    // Programme / history. Shown on every live channel, not just the ones with
+    // catch-up: on a phone or tablet the overlay hides itself after 5 s and the
+    // bottom menu is gone while watching, so this is the only way into the
+    // guide. Channels without an archive still list what is (and was) on and
+    // picking a past show just keeps the live stream running.
+    if (_isLive) _ControlAction(Icons.history, _openArchiveMenu),
   ];
 
   int _aspectIdx = 0;
