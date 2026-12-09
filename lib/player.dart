@@ -116,6 +116,14 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // Whether the provider really serves this channel's archive (null = not asked
   // yet). Filled from the cache on open and by one background probe per channel.
   bool? _archiveOk;
+  // Mirrors [_archiveOk] for the open programme sheet, so the "архив доступен"
+  // line appears the moment the probe answers, without closing the sheet.
+  final ValueNotifier<bool?> _archiveNote = ValueNotifier<bool?>(null);
+
+  void _setArchiveOk(bool? v) {
+    _archiveOk = v;
+    _archiveNote.value = v;
+  }
   // The buffering the current controller's ExoPlayer was created with.
   BetterPlayerBufferingConfiguration? _controllerBuffering;
   bool _reconnecting = false;
@@ -171,7 +179,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       if (!mounted) return;
       final known = ArchiveStatus.cached(_ch);
       if (known != null && known != _archiveOk) {
-        setState(() => _archiveOk = known);
+        setState(() => _setArchiveOk(known));
       }
     });
     _ticker = Timer.periodic(const Duration(milliseconds: 500), (_) {
@@ -294,7 +302,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _isFav = _ch.favorite;
       // Archive availability is per channel: take what the cache knows about
       // the new one, and let the probe fill it in after the first frame.
-      _archiveOk = ArchiveStatus.cached(_ch);
+      _setArchiveOk(ArchiveStatus.cached(_ch));
       _aspectIdx = 0;
     });
     _toast(_ch.name);
@@ -641,13 +649,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // The cache may already know (other channels' sessions fill it).
     final known = ArchiveStatus.cached(_ch);
     if (known != null) {
-      if (known != _archiveOk) setState(() => _archiveOk = known);
+      if (known != _archiveOk) setState(() => _setArchiveOk(known));
       return;
     }
     final ok = await ArchiveStatus.probe(_ch);
     if (ok == null) return; // could not tell — leave the icon as it is
     if (mounted && _isLive && ok != _archiveOk) {
-      setState(() => _archiveOk = ok);
+      setState(() => _setArchiveOk(ok));
     }
   }
 
@@ -1010,7 +1018,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         stamp: _stamp,
         // Known archive state: the sheet states it outright, so "есть архив" is
         // visible and not just the absence of a warning.
-        hasArchive: _archiveOk,
+        archive: _archiveNote,
         archiveDays: _ch.catchupDays,
         onLive: () {
           Navigator.of(ctx).pop();
@@ -1743,6 +1751,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     LaunchBridge.setKeepScreenOn(false);
+    _archiveNote.dispose();
     _hideTimer?.cancel();
     _ticker?.cancel();
     _watchdog?.cancel();
@@ -1759,15 +1768,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 class _ArchiveSheet extends StatefulWidget {
   final Future<List<EpgProgram>> Function() load;
   final String Function(DateTime) stamp;
-  // null = the provider has not been asked yet: the sheet says nothing.
-  final bool? hasArchive;
+  // null = the provider has not been asked yet: the sheet says nothing. A
+  // ValueListenable, so the line appears as soon as the probe answers.
+  final ValueListenable<bool?> archive;
   final int? archiveDays;
   final VoidCallback onLive;
   final void Function(EpgProgram) onPick;
   const _ArchiveSheet({
     required this.load,
     required this.stamp,
-    required this.hasArchive,
+    required this.archive,
     required this.archiveDays,
     required this.onLive,
     required this.onPick,
@@ -1820,7 +1830,12 @@ class _ArchiveSheetState extends State<_ArchiveSheet> {
               onTap: widget.onLive,
             ),
             const Divider(height: 1, color: Colors.white24),
-            if (widget.hasArchive != null) _statusLine(),
+            ValueListenableBuilder<bool?>(
+              valueListenable: widget.archive,
+              builder: (_, value, __) => value == null
+                  ? const SizedBox.shrink()
+                  : _statusLine(value),
+            ),
             Expanded(child: _buildBody()),
           ],
         ),
@@ -1828,8 +1843,7 @@ class _ArchiveSheetState extends State<_ArchiveSheet> {
     );
   }
 
-  Widget _statusLine() {
-    final ok = widget.hasArchive == true;
+  Widget _statusLine(bool ok) {
     final days = widget.archiveDays;
     final label = ok
         ? (days != null && days > 0
