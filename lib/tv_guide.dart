@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:open_tv/backend/archive_status.dart';
 import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
@@ -145,6 +146,7 @@ class _TvGuideState extends State<TvGuide> {
 
   Future<void> _load() async {
     await Error.tryAsyncNoLoading(() async {
+      await ArchiveStatus.ensureLoaded();
       _settings = await SettingsService.getSettings();
       final sources = await Sql.getEnabledSourcesMinimal();
       final channels = await Sql.getLivestreams(
@@ -584,15 +586,30 @@ class _TvGuideState extends State<TvGuide> {
         ),
         padding: const EdgeInsets.symmetric(horizontal: 8),
         alignment: Alignment.centerLeft,
-        child: Text(
-          row.channel.name,
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 13,
-            fontWeight: focused ? FontWeight.bold : FontWeight.normal,
-          ),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
+        child: Row(
+          children: [
+            if (ArchiveStatus.isKnownNoArchive(row.channel))
+              const Padding(
+                padding: EdgeInsets.only(right: 6),
+                child: Icon(
+                  Icons.event_busy,
+                  size: 14,
+                  color: Colors.white38,
+                ),
+              ),
+            Expanded(
+              child: Text(
+                row.channel.name,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: focused ? FontWeight.bold : FontWeight.normal,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
         ),
       ),
     );

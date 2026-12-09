@@ -4,6 +4,7 @@ import 'package:better_player_plus/better_player_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_tv/backend/archive.dart';
+import 'package:open_tv/backend/archive_status.dart';
 import 'package:flutter/services.dart';
 import 'package:marquee/marquee.dart';
 import 'package:open_tv/backend/epg.dart';
@@ -19,7 +20,9 @@ import 'package:open_tv/l10n/strings.dart';
 class _ControlAction {
   final IconData icon;
   final VoidCallback onTap;
-  const _ControlAction(this.icon, this.onTap);
+  // Drawn greyed out: the action exists but the channel does not support it.
+  final bool dim;
+  const _ControlAction(this.icon, this.onTap, {this.dim = false});
 }
 
 class Player extends StatefulWidget {
@@ -110,6 +113,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   bool _progressSinceSetup = false;
   bool _guideLoadScheduled = false;
   bool _archiveProgramsLoading = false;
+  // Whether the provider really serves this channel's archive (null = not asked
+  // yet). Filled from the cache on open and by one background probe per channel.
+  bool? _archiveOk;
   // The buffering the current controller's ExoPlayer was created with.
   BetterPlayerBufferingConfiguration? _controllerBuffering;
   bool _reconnecting = false;
@@ -159,6 +165,15 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       DeviceOrientation.landscapeRight,
     ]);
     _init();
+    // Grey out the programme button from the first frame when the cache already
+    // knows this channel has no archive.
+    ArchiveStatus.ensureLoaded().then((_) {
+      if (!mounted) return;
+      final known = ArchiveStatus.cached(_ch);
+      if (known != null && known != _archiveOk) {
+        setState(() => _archiveOk = known);
+      }
+    });
     _ticker = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!mounted || !_controlsVisible) return;
       if (_archiveMode) {
@@ -277,6 +292,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _programs = null;
       _liveProgram = null;
       _isFav = _ch.favorite;
+      // Archive availability is per channel: take what the cache knows about
+      // the new one, and let the probe fill it in after the first frame.
+      _archiveOk = ArchiveStatus.cached(_ch);
       _aspectIdx = 0;
     });
     _toast(_ch.name);
@@ -605,11 +623,32 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // otherwise compete with the stream for bandwidth right when it is trying
   // to start — exactly what a weak connection can't afford.
   void _onFirstProgress() {
-    if (_guideLoadScheduled) return;
-    _guideLoadScheduled = true;
-    Timer(const Duration(seconds: 5), () {
-      if (mounted && !exiting) _loadLiveProgram(cachedOnly: false);
-    });
+    if (!_guideLoadScheduled) {
+      _guideLoadScheduled = true;
+      Timer(const Duration(seconds: 5), () {
+        if (mounted && !exiting) _loadLiveProgram(cachedOnly: false);
+      });
+    }
+    // Ask the provider once whether this channel's archive plays — the video is
+    // running by now, so the kilobyte-sized request costs nothing and the answer
+    // is cached for the next time the channel is opened.
+    if (_isLive && _archiveOk == null) unawaited(_checkArchiveAvailability());
+  }
+
+  Future<void> _checkArchiveAvailability() async {
+    await ArchiveStatus.ensureLoaded();
+    if (!mounted) return;
+    // The cache may already know (other channels' sessions fill it).
+    final known = ArchiveStatus.cached(_ch);
+    if (known != null) {
+      if (known != _archiveOk) setState(() => _archiveOk = known);
+      return;
+    }
+    final ok = await ArchiveStatus.probe(_ch);
+    if (ok == null) return; // could not tell — leave the icon as it is
+    if (mounted && _isLive && ok != _archiveOk) {
+      setState(() => _archiveOk = ok);
+    }
   }
 
   BetterPlayerBufferingConfiguration _bufferingConfig() {
@@ -969,15 +1008,17 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       builder: (ctx) => _ArchiveSheet(
         load: _loadPrograms,
         stamp: _stamp,
+        // Known-missing archive: the list is still useful (what was on), but the
+        // sheet says why nothing can be rewound, instead of failing on tap.
+        archiveMissing: _archiveOk == false || !_ch.hasCatchup,
         onLive: () {
           Navigator.of(ctx).pop();
           _playLive();
         },
         onPick: (p) {
           Navigator.of(ctx).pop();
-          // No provider archive on this channel: the list is still worth
-          // showing (what was on), but there is nothing to rewind to.
-          if (!_ch.hasCatchup) {
+          // No provider archive on this channel: nothing to rewind to.
+          if (_archiveOk == false || !_ch.hasCatchup) {
             _toast(S.of(context).noArchiveForChannel);
             return;
           }
@@ -1032,8 +1073,14 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // catch-up: on a phone or tablet the overlay hides itself after 5 s and the
     // bottom menu is gone while watching, so this is the only way into the
     // guide. Channels without an archive still list what is (and was) on and
-    // picking a past show just keeps the live stream running.
-    if (_isLive) _ControlAction(Icons.history, _openArchiveMenu),
+    // picking a past show just keeps the live stream running. Once the provider
+    // has been asked and said "nothing", the icon is greyed out.
+    if (_isLive)
+      _ControlAction(
+        Icons.history,
+        _openArchiveMenu,
+        dim: _archiveOk == false,
+      ),
   ];
 
   int _aspectIdx = 0;
@@ -1648,7 +1695,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
               controls[i].onTap();
               _resetHideTimer();
             },
-            icon: Icon(controls[i].icon, color: Colors.white, size: 30),
+            icon: Icon(
+              controls[i].icon,
+              color: controls[i].dim ? Colors.white38 : Colors.white,
+              size: 30,
+            ),
           ),
         ),
       );
@@ -1707,11 +1758,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 class _ArchiveSheet extends StatefulWidget {
   final Future<List<EpgProgram>> Function() load;
   final String Function(DateTime) stamp;
+  final bool archiveMissing;
   final VoidCallback onLive;
   final void Function(EpgProgram) onPick;
   const _ArchiveSheet({
     required this.load,
     required this.stamp,
+    required this.archiveMissing,
     required this.onLive,
     required this.onPick,
   });
@@ -1763,6 +1816,29 @@ class _ArchiveSheetState extends State<_ArchiveSheet> {
               onTap: widget.onLive,
             ),
             const Divider(height: 1, color: Colors.white24),
+            if (widget.archiveMissing)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: Colors.white54,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        S.of(context).noArchiveForChannel,
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Expanded(child: _buildBody()),
           ],
         ),
