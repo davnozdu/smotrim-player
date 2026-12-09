@@ -61,6 +61,8 @@ class _TvGuideState extends State<TvGuide> {
   int _sel = 0; // index into _navRows
   int _col = 0;
   bool _loading = true;
+  // Programme data still on its way while the channel list is already usable.
+  bool _guideLoading = true;
   Settings _settings = Settings();
 
   late DateTime _windowStart;
@@ -148,20 +150,29 @@ class _TvGuideState extends State<TvGuide> {
       final channels = await Sql.getLivestreams(
         sources.map((x) => x.id).toList(),
       );
+      // 1) Channels go up straight away. The guide itself is a 40 MB feed that
+      //    takes tens of seconds to fetch and parse on a TV box; the screen must
+      //    not be a mute spinner until then — it would read as a hang.
+      _applyGuide(const <String, List<EpgProgram>>{}, channels);
       final epgUrl = _settings.extendedArchive
           ? archiveEpgUrl
           : _settings.epgUrl.trim();
-      // Whatever is already parsed (this session's memory, or the copy the
-      // previous run left on disk) goes up first — a week-deep guide is tens of
-      // megabytes to fetch and parse, and the grid must not wait for that.
+      // 2) Whatever is already parsed (memory, or the copy a previous run left
+      //    on disk) fills the grid in.
       final warm = await fetchAllPrograms(epgUrl, cachedOnly: true);
       if (warm.isNotEmpty) _applyGuide(warm, channels);
-      // Then the shared fetch: it returns the disk copy when one exists and
-      // refreshes a stale one in the background, so this is usually instant too.
+      // 3) Then the shared fetch: it returns the disk copy when one exists and
+      //    refreshes a stale one in the background, so this is usually instant.
       final programsByName = await fetchAllPrograms(epgUrl);
       _applyGuide(programsByName, channels);
+      if (mounted) setState(() => _guideLoading = false);
     }, context);
-    if (mounted && _loading) setState(() => _loading = false);
+    if (mounted && (_loading || _guideLoading)) {
+      setState(() {
+        _loading = false;
+        _guideLoading = false;
+      });
+    }
   }
 
   // Builds the rows for [channels] from a guide and swaps them in. Called once
@@ -403,6 +414,7 @@ class _TvGuideState extends State<TvGuide> {
         child: Column(
           children: [
             _searchBar(),
+            if (_guideLoading && !_loading) _loadingBanner(),
             Expanded(
               child: Focus(
                 focusNode: _focusNode,
@@ -424,6 +436,29 @@ class _TvGuideState extends State<TvGuide> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _loadingBanner() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+      child: Row(
+        children: [
+          const SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: Colors.white70,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            S.of(context).loadingGuide,
+            style: const TextStyle(color: Colors.white70, fontSize: 12),
+          ),
+        ],
       ),
     );
   }

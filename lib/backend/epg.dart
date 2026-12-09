@@ -348,6 +348,22 @@ Future<File> _guideCacheFile(String key) async {
   return File('${dir.path}/epg_guide_v2_${key.hashCode}.json');
 }
 
+// Every place an earlier build may have left this cache entry. The temp dir was
+// the location until the copy moved to application support, and an upgrade must
+// not throw away a 40 MB download it already made.
+Future<List<File>> _guideCacheCandidates(String key) async {
+  final out = <File>[];
+  try {
+    out.add(await _guideCacheFile(key));
+  } catch (_) {}
+  try {
+    final t = await getTemporaryDirectory();
+    final legacy = File('${t.path}/epg_guide_v2_${key.hashCode}.json');
+    if (out.isEmpty || out.first.path != legacy.path) out.add(legacy);
+  } catch (_) {}
+  return out;
+}
+
 // A cached guide plus how long ago it was written, so the caller can serve an
 // old copy at once and refresh it in the background.
 class _DiskGuide {
@@ -604,13 +620,17 @@ Future<Map<String, List<EpgProgram>>?> _readGuideDisk(
 // Reads the on-disk guide and reports its age (decoding happens in an isolate).
 Future<_DiskGuide?> _readGuideDiskWithAge(String key) async {
   try {
-    final f = await _guideCacheFile(key);
-    if (!await f.exists()) return null;
-    final age = DateTime.now().difference(await f.lastModified());
-    if (age > _guideStaleTtl) return null;
-    final raw = await compute(_decodeGuideFile, f.path);
-    if (raw == null) return null;
-    return _DiskGuide(_buildGuide(raw), age);
+    _DiskGuide? best;
+    for (final f in await _guideCacheCandidates(key)) {
+      if (!await f.exists()) continue;
+      final age = DateTime.now().difference(await f.lastModified());
+      if (age > _guideStaleTtl) continue;
+      if (best != null && age >= best.age) continue;
+      final raw = await compute(_decodeGuideFile, f.path);
+      if (raw == null) continue;
+      best = _DiskGuide(_buildGuide(raw), age);
+    }
+    return best;
   } catch (_) {
     return null;
   }
