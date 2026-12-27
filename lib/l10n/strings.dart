@@ -85,6 +85,25 @@ class S {
     'Архив доступен: $d суток',
     'Архів доступний: $d діб',
   );
+  String get subtitles => _t('Subtitles', 'Субтитры', 'Субтитри');
+  String get subtitlesOff => _t('Off', 'Выключены', 'Вимкнені');
+  String get quality => _t('Quality', 'Качество', 'Якість');
+  String get qualityAuto => _t('Auto', 'Авто', 'Авто');
+  String get qualityFailed => _t(
+    'The quality could not be changed',
+    'Не удалось сменить качество',
+    'Не вдалося змінити якість',
+  );
+  String nextEpisodeIn(int sec) => _t(
+    'Next episode in $sec s',
+    'Следующая серия через $sec с',
+    'Наступна серія через $sec с',
+  );
+  String get nextEpisodeHint => _t(
+    'OK — now, Back — stay here',
+    'ОК — сразу, «Назад» — остаться',
+    'ОК — одразу, «Назад» — залишитися',
+  );
   String get noOtherAudio => _t(
     'This stream has a single audio track',
     'В этом потоке одна аудиодорожка',
@@ -824,6 +843,13 @@ class S {
     'Фільми та серіали від вашого провайдера',
   );
   String get mediaSearch => _t('Search', 'Поиск', 'Пошук');
+  String get mediaYear => _t('Year', 'Год', 'Рік');
+  String get mediaRecent => _t('Watched', 'Вы смотрели', 'Ви дивилися');
+  String get mediaFromStart =>
+      _t('From the start', 'Смотреть сначала', 'Дивитися спочатку');
+  String get mediaSeen => _t('Seen', 'Просмотрено', 'Переглянуто');
+  String mediaAudio(String names) =>
+      _t('Audio: $names', 'Озвучка: $names', 'Озвучення: $names');
   String get mediaGenre => _t('Genre', 'Жанр', 'Жанр');
   String get mediaNoKey => _t(
     'Contact your dealer for activation',

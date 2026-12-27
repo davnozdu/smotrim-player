@@ -1,17 +1,23 @@
 import 'dart:async';
+import 'dart:math' show max, min;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:open_tv/backend/film_place.dart';
 import 'package:open_tv/backend/logo_cache.dart';
 import 'package:open_tv/backend/media_portal.dart';
+import 'package:open_tv/backend/media_recent.dart';
 import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/l10n/strings.dart';
+import 'package:open_tv/film_bar.dart';
 import 'package:open_tv/models/channel.dart';
+import 'package:open_tv/models/id_data.dart';
 import 'package:open_tv/models/media_type.dart';
 import 'package:open_tv/models/settings.dart';
 import 'package:open_tv/player.dart';
+import 'package:open_tv/select_dialog.dart';
 
 /// The provider's film library: categories and genres on top, posters below.
 class MediaLibrary extends StatefulWidget {
@@ -28,8 +34,13 @@ class _MediaLibraryState extends State<MediaLibrary> {
   bool _ready = false; // the saved key has been looked up
   List<PortalItem> _categories = const [];
   List<PortalItem> _genres = const [];
+  List<PortalItem> _years = const [];
+  List<PortalItem> _recent = const [];
   int _category = 0;
+  // Either of them covers the whole library, whatever the section.
   PortalItem? _genre;
+  PortalItem? _year;
+  bool _showRecent = false;
   String _query = '';
 
   final List<PortalItem> _items = [];
@@ -92,9 +103,11 @@ class _MediaLibraryState extends State<MediaLibrary> {
           if (i.kind == PortalKind.category) i,
       ];
       _genres = menu.genres;
+      _years = menu.years;
+      _recent = await MediaRecent.load();
+      if (!mounted || request != _request) return;
       _category = 0;
-      _genre = null;
-      _query = '';
+      _pickNothing();
       await _loadList();
     } catch (e) {
       if (mounted && request == _request) {
@@ -106,14 +119,32 @@ class _MediaLibraryState extends State<MediaLibrary> {
     }
   }
 
+  bool get _filtered => _genre != null || _year != null;
+
+  void _pickNothing() {
+    _genre = null;
+    _year = null;
+    _query = '';
+    _showRecent = false;
+  }
+
   Future<void> _loadList() async {
     _items.clear();
     _next = null;
     if (_scroll.hasClients) _scroll.jumpTo(0);
-    if (_query.isNotEmpty) {
+    if (_showRecent) {
+      _request++; // whatever was still on its way
+      setState(() {
+        _items.addAll(_recent);
+        _loading = false;
+        _error = null;
+      });
+    } else if (_query.isNotEmpty) {
       await _load({'cmd': 'search', 'query': _query});
+    } else if (_filtered) {
+      await _load({...?_genre?.request, ...?_year?.request});
     } else if (_categories.isNotEmpty) {
-      await _load({..._categories[_category].request, ...?_genre?.request});
+      await _load({..._categories[_category].request});
     } else {
       setState(() => _loading = false);
     }
@@ -205,41 +236,54 @@ class _MediaLibraryState extends State<MediaLibrary> {
       ),
     );
     if (text == null || !mounted) return;
-    setState(() => _query = text.trim());
+    setState(() {
+      _pickNothing();
+      _query = text.trim();
+    });
     await _loadList();
   }
 
-  Future<void> _askGenre() async {
+  Future<void> _askFilter(
+    String title,
+    List<PortalItem> options,
+    PortalItem? current,
+    void Function(PortalItem?) pick,
+  ) async {
     final s = S.of(context);
     final picked = await showDialog<int>(
       context: context,
-      builder: (ctx) => SimpleDialog(
-        title: Text(s.mediaGenre),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.of(ctx).pop(-1),
-            child: Text(s.all),
-          ),
-          for (var i = 0; i < _genres.length; i++)
-            SimpleDialogOption(
-              onPressed: () => Navigator.of(ctx).pop(i),
-              child: Text(_genres[i].title),
-            ),
+      builder: (ctx) => SelectDialog(
+        title: title,
+        selected: current == null ? 0 : options.indexOf(current) + 1,
+        action: (id) => Navigator.of(ctx).pop(id),
+        data: [
+          IdData(id: 0, data: s.all),
+          for (final (i, o) in options.indexed)
+            IdData(id: i + 1, data: _capitalized(o.title)),
         ],
       ),
     );
     if (picked == null || !mounted) return;
     setState(() {
-      _genre = picked < 0 ? null : _genres[picked];
       _query = '';
+      _showRecent = false;
+      pick(picked == 0 ? null : options[picked - 1]);
     });
     await _loadList();
   }
 
   void _pickCategory(int index) {
     setState(() {
+      _pickNothing();
       _category = index;
-      _query = '';
+    });
+    _loadList();
+  }
+
+  void _pickRecent() {
+    setState(() {
+      _pickNothing();
+      _showRecent = true;
     });
     _loadList();
   }
@@ -250,11 +294,17 @@ class _MediaLibraryState extends State<MediaLibrary> {
       _load(item.request);
       return;
     }
-    Navigator.of(context).push(
+    _openDetails(item);
+  }
+
+  Future<void> _openDetails(PortalItem item) async {
+    await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => MediaDetails(portal: _portal!, item: item),
       ),
     );
+    final recent = await MediaRecent.load();
+    if (mounted) setState(() => _recent = recent);
   }
 
   @override
@@ -305,12 +355,36 @@ class _MediaLibraryState extends State<MediaLibrary> {
               icon: Icons.filter_list,
               label: _genre?.title ?? s.mediaGenre,
               selected: _genre != null,
-              onTap: _askGenre,
+              onTap: () => _askFilter(
+                s.mediaGenre,
+                _genres,
+                _genre,
+                (g) => _genre = g,
+              ),
+            ),
+          if (_years.isNotEmpty)
+            _Chip(
+              icon: Icons.calendar_month,
+              label: _year?.title ?? s.mediaYear,
+              selected: _year != null,
+              onTap: () =>
+                  _askFilter(s.mediaYear, _years, _year, (y) => _year = y),
+            ),
+          if (_recent.isNotEmpty)
+            _Chip(
+              icon: Icons.history,
+              label: s.mediaRecent,
+              selected: _showRecent,
+              onTap: _pickRecent,
             ),
           for (var i = 0; i < _categories.length; i++)
             _Chip(
               label: _capitalized(_categories[i].title),
-              selected: !searching && i == _category,
+              selected:
+                  !searching &&
+                  !_filtered &&
+                  !_showRecent &&
+                  i == _category,
               autofocus: i == 0,
               onTap: () => _pickCategory(i),
             ),
@@ -374,9 +448,11 @@ class MediaDetails extends StatefulWidget {
 
 class _MediaDetailsState extends State<MediaDetails> {
   List<PortalItem>? _episodes;
+  PortalFilm? _film;
   Object? _error;
   // Where each film or episode was left off, by id.
   final Map<int, int> _positions = {};
+  final _nextKey = GlobalKey();
 
   bool get _isSeries => widget.item.kind == PortalKind.series;
 
@@ -387,6 +463,17 @@ class _MediaDetailsState extends State<MediaDetails> {
       _loadEpisodes();
     } else {
       _loadPositions([widget.item]);
+      _loadFilm();
+    }
+  }
+
+  Future<void> _loadFilm() async {
+    if (widget.item.request.isEmpty) return;
+    try {
+      final film = await widget.portal.film(widget.item);
+      if (mounted) setState(() => _film = film);
+    } catch (_) {
+      // Only extras: the film plays without them.
     }
   }
 
@@ -395,8 +482,15 @@ class _MediaDetailsState extends State<MediaDetails> {
     try {
       final page = await widget.portal.open(widget.item.request);
       if (!mounted) return;
-      setState(() => _episodes = page.items);
       await _loadPositions(page.items);
+      if (!mounted) return;
+      setState(() => _episodes = page.items);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final next = _nextKey.currentContext;
+        if (next != null && next.mounted) {
+          Scrollable.ensureVisible(next, alignment: 0.5);
+        }
+      });
     } catch (e) {
       if (mounted) setState(() => _error = e);
     }
@@ -415,7 +509,25 @@ class _MediaDetailsState extends State<MediaDetails> {
   // saved positions apart from those of the playlist.
   static int _playerId(PortalItem i) => -i.id;
 
-  Future<void> _play(PortalItem item, String title) async {
+  Channel _channel(PortalItem item) => Channel(
+    id: _playerId(item),
+    name: _isSeries ? '${widget.item.title} ${item.title}' : item.title,
+    image: widget.item.poster,
+    url: _film?.url ?? item.url,
+    mediaType: MediaType.movie,
+    sourceId: Channel.portalSource,
+    favorite: false,
+    catchupDays: 0,
+  );
+
+  Future<void> _playFromStart(PortalItem item) async {
+    try {
+      await Sql.setPosition(_playerId(item), 0);
+    } catch (_) {}
+    if (mounted) await _play(item);
+  }
+
+  Future<void> _play(PortalItem item) async {
     if (item.kind != PortalKind.film) {
       // A season inside a series: one level further down.
       await Navigator.of(context).push(
@@ -432,20 +544,21 @@ class _MediaDetailsState extends State<MediaDetails> {
       settings = Settings();
     }
     if (!mounted) return;
+    unawaited(MediaRecent.add(widget.item));
+    // The player goes from one episode to the next by itself.
+    final all = [
+      for (final i in _episodes ?? [item])
+        if (i.kind == PortalKind.film) i,
+    ];
+    final playlist = [for (final i in all) _channel(i)];
+    final index = max(0, all.indexOf(item));
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => Player(
           settings: settings,
-          channel: Channel(
-            id: _playerId(item),
-            name: title,
-            image: widget.item.poster,
-            url: item.url,
-            mediaType: MediaType.movie,
-            sourceId: Channel.portalSource,
-            favorite: false,
-            catchupDays: 0,
-          ),
+          channel: playlist[index],
+          playlist: playlist,
+          playlistIndex: index,
         ),
       ),
     );
@@ -457,10 +570,17 @@ class _MediaDetailsState extends State<MediaDetails> {
   String? _left(PortalItem i) {
     final sec = _positions[i.id] ?? 0;
     if (sec < 30) return null;
-    final d = Duration(seconds: sec);
-    String two(int v) => v.toString().padLeft(2, '0');
-    final tail = '${two(d.inMinutes % 60)}:${two(d.inSeconds % 60)}';
-    return d.inHours > 0 ? '${d.inHours}:$tail' : tail;
+    return filmTime(Duration(seconds: sec));
+  }
+
+  bool _seen(PortalItem i) => _positions[i.id] == seenToTheEnd;
+
+  // Where the viewer goes on: the episode left halfway, else the one after the
+  // last seen.
+  int _nextEpisode(List<PortalItem> episodes) {
+    final half = episodes.lastIndexWhere((e) => _left(e) != null);
+    final seen = episodes.lastIndexWhere(_seen);
+    return half > seen ? half : min(seen + 1, episodes.length - 1);
   }
 
   @override
@@ -471,8 +591,12 @@ class _MediaDetailsState extends State<MediaDetails> {
       if (item.year > 0) '${item.year}',
       if (item.minutes > 0) s.minutesLabel(item.minutes),
       if (item.rating > 0) '★ ${item.rating.toStringAsFixed(1)}',
-      if (item.uhd) '4K',
+      if (item.imdb > 0) 'IMDb ${item.imdb.toStringAsFixed(1)}',
+      if (item.age > 0) '${item.age}+',
+      if (item.uhd) '4K' else if (item.fullHd) '1080p',
+      if (!_isSeries && _seen(item)) s.mediaSeen,
     ].join('  ·  ');
+    final audio = _film?.audio ?? const [];
     return Scaffold(
       body: SafeArea(
         child: SingleChildScrollView(
@@ -509,17 +633,37 @@ class _MediaDetailsState extends State<MediaDetails> {
                           style: const TextStyle(color: Colors.white70),
                         ),
                       ),
+                    if (audio.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          s.mediaAudio(audio.join(', ')),
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                      ),
                     const SizedBox(height: 18),
                     if (!_isSeries)
-                      FilledButton.icon(
-                        autofocus: true,
-                        icon: const Icon(Icons.play_arrow),
-                        label: Text(
-                          _left(item) == null
-                              ? s.mediaWatch
-                              : s.mediaContinue(_left(item)!),
-                        ),
-                        onPressed: () => _play(item, item.title),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.icon(
+                            autofocus: true,
+                            icon: const Icon(Icons.play_arrow),
+                            label: Text(
+                              _left(item) == null
+                                  ? s.mediaWatch
+                                  : s.mediaContinue(_left(item)!),
+                            ),
+                            onPressed: () => _play(item),
+                          ),
+                          if (_left(item) != null)
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.replay),
+                              label: Text(s.mediaFromStart),
+                              onPressed: () => _playFromStart(item),
+                            ),
+                        ],
                       ),
                     if (item.description.isNotEmpty)
                       Padding(
@@ -559,20 +703,21 @@ class _MediaDetailsState extends State<MediaDetails> {
         Center(child: CircularProgressIndicator()),
       ];
     }
+    final next = episodes.isEmpty ? 0 : _nextEpisode(episodes);
     return [
       const SizedBox(height: 18),
       for (var i = 0; i < episodes.length; i++)
         ListTile(
-          autofocus: i == 0,
-          leading: const Icon(Icons.play_circle_outline),
+          key: i == next ? _nextKey : null,
+          autofocus: i == next,
+          leading: _seen(episodes[i])
+              ? const Icon(Icons.check_circle, color: Colors.white38)
+              : const Icon(Icons.play_circle_outline),
           title: Text(episodes[i].title),
           subtitle: _left(episodes[i]) == null
               ? null
               : Text(s.mediaContinue(_left(episodes[i])!)),
-          onTap: () => _play(
-            episodes[i],
-            '${widget.item.title} ${episodes[i].title}',
-          ),
+          onTap: () => _play(episodes[i]),
         ),
     ];
   }

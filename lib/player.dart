@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' show min;
+import 'dart:math' show max, min;
 
 import 'package:better_player_plus/better_player_plus.dart';
 import 'package:clock/clock.dart';
@@ -12,6 +12,8 @@ import 'package:open_tv/backend/archive_status.dart';
 import 'package:flutter/services.dart';
 import 'package:marquee/marquee.dart';
 import 'package:open_tv/backend/epg.dart';
+import 'package:open_tv/backend/film_master.dart';
+import 'package:open_tv/backend/film_place.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/same_channel.dart';
 import 'package:open_tv/backend/sql.dart';
@@ -22,6 +24,7 @@ import 'package:open_tv/models/id_data.dart';
 import 'package:open_tv/models/media_type.dart';
 import 'package:open_tv/models/settings.dart';
 import 'package:open_tv/select_dialog.dart';
+import 'package:open_tv/film_bar.dart';
 import 'package:open_tv/l10n/strings.dart';
 
 class _ControlAction {
@@ -172,6 +175,35 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   Duration _moviePos = Duration.zero;
   bool _movieReady = false;
   bool _movieEnded = false;
+  bool _seenBefore = false;
+  // The remote is on a film's progress bar rather than on a button.
+  bool _onBar = false;
+  // Where a film is being wound to. The jump comes once the keys rest: each one
+  // throws the loaded picture away and starts loading anew.
+  Duration? _windTarget;
+  Timer? _windTimer;
+  DateTime? _lastWind;
+  int _windHeld = 0;
+  static const _windSettle = Duration(milliseconds: 700);
+  static const _windRepeat = Duration(milliseconds: 100);
+  // The very end belongs to the film running out, not to a held key.
+  static const _windTail = Duration(seconds: 5);
+  // What the viewer chose, kept over reconnects and from episode to episode.
+  // The plugin starts every load with the first audio track.
+  BetterPlayerAsmsAudioTrack? _audio;
+  String? _subtitle; // '' = off
+  DateTime? _tracksDue;
+  List<BetterPlayerAsmsAudioTrack>? _oldAudio;
+  // Lines of the quality asked for; null = ExoPlayer decides.
+  int? _quality;
+  // The one actually held, and the playlist that is done with.
+  int? _heldQuality;
+  FilmMaster? _master;
+  // Seconds until the next episode starts by itself.
+  int? _nextIn;
+  Timer? _nextTimer;
+  static const _nextAfter = 8;
+  DateTime _placeSaved = clock.now();
   // True only when the *user* paused. The watchdog must never fight a
   // deliberate pause, but it must still recover a stream that is stopped for
   // any other reason (failed load, fatal decoder error, dead socket).
@@ -294,6 +326,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _trackArchive();
       _checkAlive();
       _watchStuck();
+      if (_isMovie) _watchFilm();
     });
     _resetInactivityTimer();
     _markActiveChannel();
@@ -574,6 +607,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _trackArchive();
       // Stop the watchdog from "recovering" a stream we parked on purpose.
       _backgrounded = true;
+      if (_isMovie) {
+        _cancelNext();
+        if (!_movieEnded) _savePlace(); // the system may close us any moment
+      }
       _cancelRetry();
       _stopHostProbe();
       _pausedAt ??= clock.now();
@@ -961,8 +998,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     }
     if (_isMovie) {
       try {
-        final secs = await Sql.getPosition(_ch.id!);
-        if (secs != null && secs > 0) _moviePos = Duration(seconds: secs);
+        _moviePos = await _savedPlace();
       } catch (_) {}
       if (!mounted || exiting) return;
     }
@@ -997,13 +1033,15 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (!mounted || exiting || load != _loadId) return;
     final kept = await _keep(url, hdr, live, again);
     if (!mounted || exiting || load != _loadId) return;
+    final held = kept == null ? await _hold(url, hdr) : null;
+    if (!mounted || exiting || load != _loadId) return;
     if (kept == null) _letGo();
     _kept = kept;
     _source = url;
     final buffering = _bufferingConfig();
     final ds = BetterPlayerDataSource(
       BetterPlayerDataSourceType.network,
-      kept ?? url,
+      kept ?? held ?? url,
       liveStream: live,
       headers: hdr.isNotEmpty ? hdr : null,
       bufferingConfiguration: buffering,
@@ -1044,6 +1082,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
           controlsConfiguration: const BetterPlayerControlsConfiguration(
             showControls: false,
           ),
+          // To be read from the sofa.
+          subtitlesConfiguration: const BetterPlayerSubtitlesConfiguration(
+            fontSize: 26,
+            bottomPadding: 36,
+          ),
         ),
       );
       controller.addEventsListener(_onEvent);
@@ -1056,6 +1099,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _streamDead = false;
     _movieReady = false;
     _movieEnded = false;
+    _tracksDue = clock.now();
+    _oldAudio = controller.betterPlayerAsmsAudioTracks;
     final loading = controller.setupDataSource(ds);
     // Owned from the first moment: whatever happens next — a zap, Back, a
     // reconnect — works on this player instead of leaving it to load unseen.
@@ -1167,7 +1212,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         break;
       case BetterPlayerEventType.finished:
         if (_isMovie) {
-          _movieEnded = true;
+          _onFilmEnd();
         } else if (!_archiveMode) {
           _scheduleReconnect();
         }
@@ -1597,11 +1642,14 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   }
 
   List<_ControlAction> get _controls => [
+    if (_isMovie && _index > 0)
+      _ControlAction(Icons.skip_previous, () => _openEpisode(-1)),
     _ControlAction(Icons.replay_30, () => _seekRelative(-30)),
     _ControlAction(Icons.replay_5, () => _seekRelative(-5)),
     _ControlAction(_isPlaying ? Icons.pause : Icons.play_arrow, _togglePlay),
     _ControlAction(Icons.forward_5, () => _seekRelative(5)),
     _ControlAction(Icons.forward_30, () => _seekRelative(30)),
+    if (_hasNext) _ControlAction(Icons.skip_next, () => _openEpisode(1)),
     if (_ch.sourceId != Channel.portalSource)
       _ControlAction(
         _isFav ? Icons.favorite : Icons.favorite_border,
@@ -1614,6 +1662,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // a stream changes under it (see _openAudioModal).
     if ((_controller?.betterPlayerAsmsAudioTracks?.length ?? 0) > 1)
       _ControlAction(Icons.audiotrack, _openAudioModal),
+    if (_isMovie && _subtitles.isNotEmpty)
+      _ControlAction(Icons.subtitles, _openSubtitles),
+    if (_qualities.length > 1)
+      _ControlAction(Icons.high_quality, _openQuality),
     _ControlAction(Icons.aspect_ratio, _cycleAspect),
     // Programme / history. Shown on every live channel, not just the ones with
     // catch-up: on a phone or tablet the overlay hides itself after 5 s and the
@@ -1690,6 +1742,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   void _togglePlay() {
     final c = _controller;
     if (c == null) return;
+    if (_movieEnded) {
+      _cancelNext();
+      _userPaused = false;
+      _windTarget = Duration.zero; // once more from the start
+      _applyWind();
+      return;
+    }
     if (c.isPlaying() ?? false) {
       _userPaused = true; // deliberate pause — the watchdog must leave it alone
       _trackArchive();
@@ -1740,13 +1799,15 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       });
       return;
     }
+    if (_isMovie) {
+      _wind(Duration(seconds: seconds));
+      return;
+    }
     var target = _position + Duration(seconds: seconds);
     if (target < Duration.zero) target = Duration.zero;
     final dur = _duration;
     if (dur > Duration.zero && target > dur) target = dur;
     _restartStallClock();
-    _movieEnded = false;
-    if (_isMovie) _moviePos = target;
     c.seekTo(target);
   }
 
@@ -1771,31 +1832,363 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _toast(S.of(context).noOtherAudio);
       return;
     }
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      builder: (ctx) => SelectDialog(
-        title: S.of(context).selectAudio,
-        action: (id) {
-          _controller?.setAudioTrack(tracks[id]);
-          Navigator.of(ctx).pop();
-        },
-        data: tracks
-            .asMap()
-            .entries
-            .map(
-              (e) => IdData(
-                id: e.key,
-                data: e.value.label ?? e.value.language ?? "Audio ${e.key + 1}",
-              ),
-            )
-            .toList(),
-      ),
+    final now = _audio ?? _controller?.betterPlayerAsmsAudioTrack;
+    final picked = await _pick(S.of(context).selectAudio, [
+      for (final (i, t) in tracks.indexed)
+        t.label ?? t.language ?? 'Audio ${i + 1}',
+    ], tracks.indexWhere((t) => t.id == now?.id && t.label == now?.label));
+    if (picked == null || !mounted) return;
+    _audio = tracks[picked];
+    _setAudio(tracks[picked]);
+  }
+
+  // The plugin ignores a track whose language is not given.
+  void _setAudio(BetterPlayerAsmsAudioTrack t) => _controller?.setAudioTrack(
+    t.language != null
+        ? t
+        : BetterPlayerAsmsAudioTrack(id: t.id, label: t.label, language: ''),
+  );
+
+  Future<int?> _pick(String title, List<String> names, int current) =>
+      showDialog<int>(
+        context: context,
+        builder: (ctx) => SelectDialog(
+          title: title,
+          selected: current < 0 ? 0 : current,
+          action: (id) => Navigator.of(ctx).pop(id),
+          data: [
+            for (final (i, name) in names.indexed) IdData(id: i, data: name),
+          ],
+        ),
+      );
+
+  // ---- Films ----------------------------------------------------------------
+
+  bool get _hasNext => _isMovie && _index + 1 < _playlist.length;
+
+  void _wind(Duration by) => _windTo((_windTarget ?? _position) + by);
+
+  void _windTo(Duration to, {bool dropped = true}) {
+    _resetHideTimer();
+    final last = _duration - _windTail;
+    if (!_movieReady || last <= Duration.zero) return; // nothing to wind yet
+    if (to > last) to = last;
+    if (to < Duration.zero) to = Duration.zero;
+    setState(() => _windTarget = to);
+    _windTimer?.cancel();
+    if (dropped) _windTimer = Timer(_windSettle, _applyWind);
+  }
+
+  Future<void> _applyWind() async {
+    _windTimer?.cancel();
+    final to = _windTarget;
+    final c = _controller;
+    if (to == null || c == null) return;
+    _restartStallClock();
+    final over = _movieEnded;
+    _movieEnded = false;
+    _moviePos = to;
+    try {
+      await c.seekTo(to);
+      if (over && !_userPaused) await c.play();
+    } catch (_) {
+      // Failed meanwhile: the reconnect puts the film to [_moviePos].
+    }
+    // Held until now, or the bar would jump back for a moment.
+    if (mounted && _windTarget == to) setState(() => _windTarget = null);
+  }
+
+  void _cancelWind() {
+    _windTimer?.cancel();
+    setState(() => _windTarget = null);
+  }
+
+  // One press is ten seconds. Held down, the steps grow, but a short episode
+  // must not fly past.
+  void _windKey(KeyEvent event, bool forward) {
+    final now = clock.now();
+    if (event is KeyDownEvent) {
+      _windHeld = 0;
+    } else {
+      final last = _lastWind;
+      if (last != null && now.difference(last) < _windRepeat) return;
+      _windHeld++;
+    }
+    _lastWind = now;
+    final most = max(10, _duration.inSeconds ~/ 100);
+    final step = min(_windHeld < 10 ? 10 : _windHeld < 30 ? 30 : 60, most);
+    _wind(Duration(seconds: forward ? step : -step));
+  }
+
+  // Keys that mean something else in a film; null = as everywhere.
+  KeyEventResult? _onFilmKey(KeyEvent event, LogicalKeyboardKey k) {
+    final pressed = event is KeyDownEvent;
+    final enter =
+        k == LogicalKeyboardKey.select || k == LogicalKeyboardKey.enter;
+    if (_nextIn != null && enter) {
+      if (pressed) _openEpisode(1);
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaPlayPause ||
+        k == LogicalKeyboardKey.mediaPlay ||
+        k == LogicalKeyboardKey.mediaPause) {
+      if (pressed) {
+        final playing = _controller?.isPlaying() ?? false;
+        if (k == LogicalKeyboardKey.mediaPlayPause ||
+            playing == (k == LogicalKeyboardKey.mediaPause)) {
+          _togglePlay();
+        }
+        _showControls();
+      }
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaTrackNext ||
+        k == LogicalKeyboardKey.mediaTrackPrevious) {
+      if (pressed) {
+        _openEpisode(k == LogicalKeyboardKey.mediaTrackNext ? 1 : -1);
+      }
+      return KeyEventResult.handled;
+    }
+    final media =
+        k == LogicalKeyboardKey.mediaFastForward ||
+        k == LogicalKeyboardKey.mediaRewind;
+    final forward =
+        k == LogicalKeyboardKey.arrowRight ||
+        k == LogicalKeyboardKey.mediaFastForward;
+    if (media ||
+        ((forward || k == LogicalKeyboardKey.arrowLeft) &&
+            (!_controlsVisible || _onBar))) {
+      if (!_controlsVisible) _showControls();
+      setState(() => _onBar = true);
+      _windKey(event, forward);
+      return KeyEventResult.handled;
+    }
+    if (!_controlsVisible) return null;
+    if (k == LogicalKeyboardKey.arrowUp || k == LogicalKeyboardKey.arrowDown) {
+      setState(() => _onBar = k == LogicalKeyboardKey.arrowUp);
+      _resetHideTimer();
+      return KeyEventResult.handled;
+    }
+    if (enter && _onBar) {
+      if (pressed) _windTarget == null ? _togglePlay() : _applyWind();
+      _resetHideTimer();
+      return KeyEventResult.handled;
+    }
+    return null;
+  }
+
+  // Twice a second while a film is open.
+  void _watchFilm() {
+    _restoreTracks();
+    if (!_movieReady || _userPaused || _movieEnded) return;
+    // Not only on the way out: boxes are switched off at the wall.
+    if (clock.now().difference(_placeSaved) >= const Duration(minutes: 1)) {
+      _savePlace();
+    }
+  }
+
+  void _savePlace() {
+    _placeSaved = clock.now();
+    final id = _ch.id;
+    if (id == null) return;
+    // A player that failed, or hasn't loaded yet, reports zero: keep the place
+    // known from before.
+    final pos = _movieReady && _position > Duration.zero
+        ? _position
+        : _moviePos;
+    final place = placeToKeep(
+      at: pos,
+      length: _movieReady ? _duration : Duration.zero,
+      ended: _movieEnded,
+      seenBefore: _seenBefore,
     );
+    unawaited(
+      Sql.setPosition(id, place).then<void>((_) {}, onError: (_) {}),
+    );
+  }
+
+  // A fresh load is prepared: bring back the audio and subtitles chosen before.
+  void _restoreTracks() {
+    final since = _tracksDue;
+    final c = _controller;
+    if (since == null || c == null || !(c.isVideoInitialized() ?? false)) {
+      return;
+    }
+    // The plugin reads the tracks from the playlist on its own. Until it has,
+    // it still holds those of the previous load.
+    final tracks = c.betterPlayerAsmsAudioTracks;
+    final read = tracks != null && !identical(tracks, _oldAudio);
+    if (!read && clock.now().difference(since) < const Duration(seconds: 6)) {
+      return;
+    }
+    _tracksDue = null;
+    final wanted = _audio;
+    if (wanted != null) {
+      final same = !read
+          ? wanted
+          : tracks.where((t) => t.label == wanted.label).firstOrNull ??
+                tracks.where((t) => t.language == wanted.language).firstOrNull;
+      if (same != null) _setAudio(same);
+    }
+    final subtitle = _subtitle;
+    if (subtitle != null) _setSubtitle(subtitle);
+    if (mounted) setState(() {});
+  }
+
+  List<BetterPlayerSubtitlesSource> get _subtitles => [
+    for (final s
+        in _controller?.betterPlayerSubtitlesSourceList ??
+            const <BetterPlayerSubtitlesSource>[])
+      if (s.type != BetterPlayerSubtitlesSourceType.none) s,
+  ];
+
+  void _setSubtitle(String name) {
+    final found = _subtitles.where((s) => (s.name ?? '') == name).firstOrNull;
+    _controller?.setupSubtitleSource(
+      found ??
+          BetterPlayerSubtitlesSource(
+            type: BetterPlayerSubtitlesSourceType.none,
+          ),
+    );
+  }
+
+  Future<void> _openSubtitles() async {
+    final s = S.of(context);
+    final names = [for (final t in _subtitles) t.name ?? ''];
+    final now = _controller?.betterPlayerSubtitlesSource;
+    final picked = await _pick(
+      s.subtitles,
+      [s.subtitlesOff, ...names],
+      now?.type == BetterPlayerSubtitlesSourceType.none
+          ? 0
+          : names.indexOf(now?.name ?? '') + 1,
+    );
+    if (picked == null || !mounted) return;
+    _setSubtitle(_subtitle = picked == 0 ? '' : names[picked - 1]);
+  }
+
+  // Qualities the film comes in, best first.
+  List<int> get _qualities {
+    if (!_isMovie) return const [];
+    final held = _heldQuality == null ? null : _master;
+    if (held != null) return held.qualities;
+    return {
+      for (final t
+          in _controller?.betterPlayerAsmsTracks ??
+              const <BetterPlayerAsmsTrack>[])
+        if ((t.height ?? 0) > 0) linesOf(t.width ?? 0, t.height!),
+    }.toList()..sort((a, b) => b.compareTo(a));
+  }
+
+  Future<void> _openQuality() async {
+    final s = S.of(context);
+    final qualities = _qualities;
+    final picked = await _pick(s.quality, [
+      s.qualityAuto,
+      for (final q in qualities) qualityName(q),
+    ], qualities.indexOf(_heldQuality ?? 0) + 1);
+    if (picked == null || !mounted) return;
+    final wanted = picked == 0 ? null : qualities[picked - 1];
+    if (wanted == _heldQuality) return;
+    _quality = wanted;
+    if (_movieReady && _position > Duration.zero) _moviePos = _position;
+    _userPaused = false;
+    _reconnectAttempts = 0;
+    await _setup(_ch.url!, false);
+    if (mounted && wanted != null && _heldQuality == null) {
+      _quality = null;
+      _toast(s.qualityFailed);
+    }
+  }
+
+  // Our address for the film in the chosen quality; null = as the provider
+  // has it, which is also the way out of any trouble with ours.
+  Future<String?> _hold(String url, Map<String, String> headers) async {
+    _heldQuality = null;
+    final wanted = _quality;
+    if (!_isMovie ||
+        wanted == null ||
+        _reconnectAttempts > _keeperTries ||
+        _formatOf(url) != BetterPlayerVideoFormat.hls) {
+      return null;
+    }
+    try {
+      final master = _master ??= await FilmMaster.fetch(
+        url,
+        headers,
+      ).timeout(const Duration(seconds: 6));
+      if (master == null || master.qualities.length < 2) return null;
+      final lines = master.nearest(wanted);
+      final address = await MasterHost.instance.serve(master.only(lines));
+      _heldQuality = lines;
+      return address;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _onFilmEnd() {
+    if (_movieEnded || !_movieReady) return;
+    _movieEnded = true;
+    _savePlace();
+    if (_hasNext) {
+      _hideControls();
+      setState(() => _nextIn = _nextAfter);
+      _nextTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        final left = _nextIn! - 1;
+        if (left > 0) {
+          setState(() => _nextIn = left);
+        } else {
+          _openEpisode(1);
+        }
+      });
+    } else if (mounted) {
+      _showControls();
+    }
+  }
+
+  void _cancelNext() {
+    _nextTimer?.cancel();
+    if (_nextIn != null && mounted) setState(() => _nextIn = null);
+  }
+
+  Future<void> _openEpisode(int by) async {
+    final to = _index + by;
+    if (!_isMovie || to < 0 || to >= _playlist.length) return;
+    _cancelNext();
+    _windTimer?.cancel();
+    if (!_movieEnded) _savePlace();
+    final aspect = _aspectIdx;
+    _changeChannel(() => _index = to);
+    _aspectIdx = aspect; // the picture keeps the shape the viewer gave it
+    _windTarget = null;
+    _master = null;
+    _moviePos = Duration.zero;
+    _movieReady = false;
+    _movieEnded = false;
+    await _controller?.pause(); // not the old one while the new one loads
+    _userPaused = false;
+    final session = _session;
+    try {
+      _moviePos = await _savedPlace();
+    } catch (_) {}
+    if (!mounted || exiting || session != _session) return;
+    await _setup(_ch.url!, false);
+  }
+
+  Future<Duration> _savedPlace() async {
+    _seenBefore = false;
+    final place = await Sql.getPosition(_ch.id!) ?? 0;
+    _seenBefore = place == seenToTheEnd;
+    return Duration(seconds: max(0, place));
   }
 
   void _showControls() {
     _syncArchiveProgram();
+    if (_isMovie) {
+      _onBar = false;
+      _focusedIndex = _controls.indexWhere((c) => c.onTap == _togglePlay);
+    }
     setState(() => _controlsVisible = true);
     _resetHideTimer();
     _loadLiveProgram(); // refresh the "now" programme each time controls open
@@ -1803,13 +2196,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   void _hideControls() {
     _hideTimer?.cancel();
-    setState(() => _controlsVisible = false);
+    setState(() {
+      _controlsVisible = false;
+      _onBar = false;
+    });
   }
 
   void _resetHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 5), () {
-      if (mounted) setState(() => _controlsVisible = false);
+      if (mounted) _hideControls();
     });
   }
 
@@ -1820,6 +2216,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _resetInactivityTimer(); // any remote activity resets the inactivity timer
     final k = event.logicalKey;
     final controls = _controls;
+    if (_isMovie) {
+      final result = _onFilmKey(event, k);
+      if (result != null) return result;
+    }
     // Channel zapping (live only): up = previous, down = next. Also honours the
     // hardware Channel +/- keys when present.
     if (_isLive &&
@@ -1900,7 +2300,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
-        if (_controlsVisible) {
+        if (_nextIn != null) {
+          _cancelNext();
+        } else if (_windTarget != null) {
+          _cancelWind();
+        } else if (_controlsVisible) {
           _hideControls();
         } else if (_offer.isNotEmpty) {
           _offerDismissed = true;
@@ -1947,6 +2351,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
                     ),
                   ),
                 _buildOverlay(context),
+                if (_nextIn != null) _buildNext(context),
               ],
             ),
           ),
@@ -2287,39 +2692,70 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         ],
       );
     }
-    final total = _duration.inMilliseconds == 0 ? 1 : _duration.inMilliseconds;
-    final value = (_position.inMilliseconds / total).clamp(0.0, 1.0);
-    return Row(
-      children: [
-        Text(
-          _format(_position),
-          style: const TextStyle(color: Colors.white, fontSize: 13),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: value,
-              minHeight: 6,
-              backgroundColor: Colors.white24,
-              valueColor: const AlwaysStoppedAnimation(Colors.blue),
-            ),
+    final loaded = _controller?.videoPlayerController?.value.buffered;
+    return FilmBar(
+      position: _position,
+      duration: _duration,
+      buffered: loaded == null || loaded.isEmpty
+          ? Duration.zero
+          : loaded.last.end,
+      target: _windTarget,
+      focused: _controlsVisible && _onBar,
+      onDrag: (to) => _windTo(to, dropped: false),
+      onDrop: _applyWind,
+    );
+  }
+
+  Widget _buildNext(BuildContext context) {
+    final s = S.of(context);
+    return Positioned(
+      right: 32,
+      bottom: 32,
+      child: GestureDetector(
+        onTap: () => _openEpisode(1),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 420),
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+          decoration: BoxDecoration(
+            color: Colors.black87,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.white54),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.nextEpisodeIn(_nextIn!),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                _hasNext ? _playlist[_index + 1].name : '',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 15),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                s.nextEpisodeHint,
+                style: const TextStyle(color: Colors.white60, fontSize: 13),
+              ),
+            ],
           ),
         ),
-        const SizedBox(width: 10),
-        Text(
-          _format(_duration),
-          style: const TextStyle(color: Colors.white, fontSize: 13),
-        ),
-      ],
+      ),
     );
   }
 
   List<Widget> _buildControlButtons() {
     final controls = _controls;
     return List.generate(controls.length, (i) {
-      final focused = _controlsVisible && _focusedIndex == i;
+      final focused = _controlsVisible && !_onBar && _focusedIndex == i;
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: Container(
@@ -2348,13 +2784,6 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     });
   }
 
-  String _format(Duration d) {
-    final h = d.inHours;
-    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return h > 0 ? "$h:$m:$s" : "$m:$s";
-  }
-
   void onExit() async {
     if (exiting) return;
     exiting = true;
@@ -2362,15 +2791,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // lands in the menu next time (Resume playback only continues a stream that
     // was interrupted by power-off, not one the user deliberately closed).
     Sql.setSetting('activeChannelId', null);
-    if (_isMovie) {
-      // A player that failed, or hasn't loaded yet, reports zero: keep the
-      // place known from before.
-      final pos = _movieReady && _position > Duration.zero
-          ? _position
-          : _moviePos;
-      // Watched to the end: next time it starts from the beginning.
-      Sql.setPosition(_ch.id!, _movieEnded ? 0 : pos.inSeconds);
-    }
+    if (_isMovie) _savePlace();
     Navigator.of(context).pop();
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.portraitUp,
@@ -2392,6 +2813,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _inactivityTimer?.cancel();
     _seekDebounce?.cancel();
     _zapTimer?.cancel();
+    _windTimer?.cancel();
+    _nextTimer?.cancel();
+    if (_isMovie) MasterHost.instance.close();
     _cancelRetry();
     _stopHostProbe();
     _letGo();

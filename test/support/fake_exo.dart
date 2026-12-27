@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:better_player_plus/better_player_plus.dart';
@@ -7,6 +8,7 @@ import 'package:better_player_plus/src/video_player/video_player_platform_interf
 import 'package:clock/clock.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:open_tv/backend/film_master.dart';
 import 'package:open_tv/backend/stream_keeper.dart';
 
 /// What the line to the provider is doing.
@@ -40,6 +42,7 @@ class FakePlayer {
   bool disposed = false;
   Duration position = Duration.zero;
   Duration buffered = Duration.zero;
+  bool ended = false;
   DateTime? waitingSince;
 
   /// The connection this load runs over is dead: nothing more will arrive on
@@ -64,7 +67,17 @@ class FakeExo extends VideoPlayerPlatform {
     players.clear();
     loads.clear();
     stuckUrls.clear();
+    length = null;
+    audio.clear();
+    seeks.clear();
   }
+
+  /// How long a film is. Left out, it is a minute long and never ends.
+  Duration? length;
+
+  /// Audio tracks asked for, and places jumped to.
+  final audio = <({String? name, int? index})>[];
+  final seeks = <Duration>[];
 
   /// Call inside the test body: the timer has to live on the test's clock.
   void start() => _tick = Timer.periodic(step, (_) => _step());
@@ -121,13 +134,20 @@ class FakeExo extends VideoPlayerPlatform {
           p.events.add(VideoEvent(
             eventType: VideoEventType.initialized,
             key: null,
-            duration: const Duration(seconds: 60),
+            duration: length ?? const Duration(seconds: 60),
             size: const Size(1280, 720),
           ));
           p.events.add(VideoEvent(eventType: VideoEventType.bufferingEnd, key: null));
         }
+        if (p.ended) continue;
         if (p.playWhenReady) p.position += step;
         p.buffered = p.position + cushion;
+        final end = length;
+        if (end != null && p.position >= end) {
+          p.ended = true;
+          p.position = p.buffered = end;
+          p.events.add(VideoEvent(eventType: VideoEventType.completed, key: null));
+        }
       } else {
         if (p.ready && p.playWhenReady && p.position < p.buffered) {
           p.position += step; // eats what was buffered
@@ -185,6 +205,7 @@ class FakeExo extends VideoPlayerPlatform {
       ..format = dataSource.formatHint
       ..ready = false
       ..failed = false
+      ..ended = false
       ..hung = false
       ..lostRequestUntil = null
       ..waitingSince = null
@@ -199,8 +220,13 @@ class FakeExo extends VideoPlayerPlatform {
   Future<void> pause(int? textureId) async =>
       players[textureId]?.playWhenReady = false;
   @override
-  Future<void> seekTo(int? textureId, Duration? position) async =>
-      players[textureId]?.position = position!;
+  Future<void> seekTo(int? textureId, Duration? position) async {
+    seeks.add(position!);
+    players[textureId]
+      ?..position = position
+      ..ended = false;
+  }
+
   @override
   Future<Duration> getPosition(int? textureId) async {
     final p = players[textureId]!;
@@ -225,7 +251,11 @@ class FakeExo extends VideoPlayerPlatform {
   @override
   Future<void> setTrackParameters(int? t, int? w, int? h, int? b) async {}
   @override
-  Future<void> setAudioTrack(int? textureId, String? name, int? index) async {}
+  Future<void> setAudioTrack(int? textureId, String? name, int? index) async {
+    // Before the stream is prepared ExoPlayer knows no tracks and ignores it.
+    if (players[textureId]!.ready) audio.add((name: name, index: index));
+  }
+
   @override
   Future<void> setMixWithOthers(int? textureId, bool mixWithOthers) async {}
   @override
@@ -280,6 +310,82 @@ class _NoHttpClient implements HttpClient {
   Future<HttpClientRequest> openUrl(String method, Uri url) => _refuse();
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Hands out the playlists in [pages]; any other address finds no network.
+class FakeWeb extends HttpOverrides {
+  final pages = <String, String>{};
+
+  /// How long a playlist takes to arrive.
+  Duration delay = Duration.zero;
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => _WebClient(this);
+}
+
+class _WebClient extends _NoHttpClient {
+  _WebClient(this.web);
+  final FakeWeb web;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    if (web.delay > Duration.zero) await Future<void>.delayed(web.delay);
+    final text = web.pages['$url'];
+    return text == null ? _refuse() : _WebRequest(text);
+  }
+}
+
+class _WebRequest implements HttpClientRequest {
+  _WebRequest(this.text);
+  final String text;
+  @override
+  final HttpHeaders headers = _WebHeaders();
+  @override
+  Future<HttpClientResponse> close() async => _WebResponse(text);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _WebHeaders implements HttpHeaders {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _WebResponse extends Stream<List<int>> implements HttpClientResponse {
+  _WebResponse(this.text);
+  final String text;
+  @override
+  int get statusCode => 200;
+  @override
+  List<RedirectInfo> get redirects => const [];
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => Stream.value(utf8.encode(text)).listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Keeps the playlist it is given instead of opening a port for it.
+class FakeMasterHost extends MasterHost {
+  final served = <String>[];
+  bool broken = false;
+  static const address = 'http://127.0.0.1:2/film/master.m3u8';
+  @override
+  Future<String> serve(String text) async {
+    if (broken) throw const SocketException('no server');
+    served.add(text);
+    return address;
+  }
+
+  @override
+  void close() {}
 }
 
 /// Bare connections to the stream's server succeed or fail with the line.

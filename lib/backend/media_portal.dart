@@ -48,7 +48,14 @@ class MediaPortal {
   Future<PortalPage> search(String text) =>
       open({'cmd': 'search', 'query': text});
 
-  Future<PortalPage> open(Map<String, dynamic> request) async {
+  Future<PortalPage> open(Map<String, dynamic> request) async =>
+      PortalPage._(await _ask(request), request);
+
+  /// What the lists leave out about a film.
+  Future<PortalFilm> film(PortalItem item) async =>
+      PortalFilm._(await _ask(item.request));
+
+  Future<Map<String, dynamic>> _ask(Map<String, dynamic> request) async {
     final body = jsonEncode({'key': key, ...request});
     for (var attempt = 0; ; attempt++) {
       try {
@@ -72,7 +79,7 @@ class MediaPortal {
             refused: true,
           );
         }
-        return PortalPage._(data, request);
+        return data;
       } on PortalException catch (e) {
         if (e.refused || attempt >= 1) rethrow;
       } catch (_) {
@@ -109,6 +116,9 @@ class PortalItem {
   final int year;
   final int minutes;
   final double rating;
+  final double imdb;
+  final int age;
+  final bool fullHd;
   final bool uhd;
 
   const PortalItem({
@@ -122,10 +132,31 @@ class PortalItem {
     this.year = 0,
     this.minutes = 0,
     this.rating = 0,
+    this.imdb = 0,
+    this.age = 0,
+    this.fullHd = false,
     this.uhd = false,
   });
 
-  static PortalItem? _from(Object? json) {
+  /// As the portal writes it, for [fromJson].
+  Map<String, Object?> toJson() => {
+    'type': kind == PortalKind.series ? 'multistream' : 'stream',
+    'title': title,
+    'request': request,
+    'fid': id,
+    'img': poster,
+    'url': url,
+    'description': description,
+    'year': year,
+    'duration': minutes,
+    'rating_kp': rating,
+    'rating_imdb': imdb,
+    'agelimit': age,
+    'fhd': fullHd,
+    '4k': uhd,
+  };
+
+  static PortalItem? fromJson(Object? json) {
     if (json is! Map<String, dynamic>) return null;
     final kind = switch (json['type']) {
       'category' => PortalKind.category,
@@ -149,9 +180,22 @@ class PortalItem {
       year: _number(json['year']).toInt(),
       minutes: _number(json['duration']).toInt(),
       rating: _number(json['rating_kp']).toDouble(),
+      imdb: _number(json['rating_imdb']).toDouble(),
+      age: _number(json['agelimit']).toInt(),
+      fullHd: json['fhd'] == true,
       uhd: json['4k'] == true,
     );
   }
+}
+
+class PortalFilm {
+  /// The film's address, in case the one from the list has gone stale.
+  final String? url;
+  final List<String> audio;
+
+  PortalFilm._(Map<String, dynamic> json)
+    : url = _text(json['url']),
+      audio = [for (final a in _list(json['audio'])) ?_text(_map(a)['name'])];
 }
 
 class PortalPage {
@@ -160,15 +204,19 @@ class PortalPage {
   /// Opens the following page; null on the last one.
   final Map<String, dynamic>? next;
 
-  /// Genres, with the request part that selects each.
+  /// Genres and years, each with the request that selects it. Such a request
+  /// is sent alone: inside a section's request the portal ignores it. It covers
+  /// the whole library, and a genre can go together with a year.
   final List<PortalItem> genres;
+  final List<PortalItem> years;
 
   PortalPage._(Map<String, dynamic> json, Map<String, dynamic> request)
     : items = [
-        for (final i in _list(json['items'])) ?PortalItem._from(i),
+        for (final i in _list(json['items'])) ?PortalItem.fromJson(i),
       ],
       next = _nextOf(json, request),
-      genres = _genresOf(json);
+      genres = _filter(json, 'genre'),
+      years = _filter(json, 'years');
 
   static Map<String, dynamic>? _nextOf(
     Map<String, dynamic> json,
@@ -183,19 +231,19 @@ class PortalPage {
     return null;
   }
 
-  static List<PortalItem> _genresOf(Map<String, dynamic> json) {
+  static List<PortalItem> _filter(Map<String, dynamic> json, String by) {
     for (final f in _list(_map(json['controls'])['filters'])) {
       final items = _list(_map(f)['items']);
-      final genres = [
+      final options = [
         for (final i in items)
-          if (_map(_map(i)['request']).containsKey('genre'))
+          if (_map(_map(i)['request']).containsKey(by))
             PortalItem(
               kind: PortalKind.category,
               title: _text(_map(i)['title']) ?? '',
               request: _map(_map(i)['request']),
             ),
       ];
-      if (genres.isNotEmpty) return genres;
+      if (options.isNotEmpty) return options;
     }
     return const [];
   }
