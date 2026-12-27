@@ -501,6 +501,20 @@ void main() {
       await close(t);
     });
 
+    testWidgets('winding back at the end stays in this one', (t) async {
+      exo.length = const Duration(seconds: 60);
+      await open(t, films: 2);
+      await wait(t, 58);
+      expect(find.textContaining('Next episode'), findsOneWidget);
+      await press(t, [left, left]);
+      expect(find.textContaining('Next episode'), findsNothing);
+      await wait(t, 10);
+      expect(exo.loads.last.url, address(1));
+      expect(at, inInclusiveRange(40, 55));
+      expect(exo.playing, isTrue);
+      await close(t);
+    });
+
     testWidgets('buttons lead to the neighbours', (t) async {
       await open(t, films: 3, index: 1);
       await press(t, [ok]);

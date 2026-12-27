@@ -1181,11 +1181,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     }
     // bufferSeconds <= 0 means "Auto": start moderate, grow on repeated stalls.
     final configured = widget.settings.bufferSeconds;
-    final sec = configured <= 0 ? _autoBufferSec : configured;
+    // A film is all there at once: the player itself can hold more of it, no
+    // keeper needed. Not too much, a minute of 4K is 120 MB.
+    final film = _isMovie && widget.settings.steadyMode;
+    final sec = configured > 0
+        ? configured
+        : max(_autoBufferSec, film ? 40 : 0);
     final ms = sec * 1000;
     return BetterPlayerBufferingConfiguration(
       minBufferMs: ms,
-      maxBufferMs: (ms * 2).clamp(30000, 600000),
+      maxBufferMs: (film ? ms * 3 ~/ 2 : ms * 2).clamp(30000, 600000),
       bufferForPlaybackMs: 2500,
       // After a stall, refill more before resuming as the buffer grows (5 s at
       // 20 s, up to 15 s). Resuming on a thin margin over a weak line just
@@ -1883,6 +1888,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _resetHideTimer();
     final last = _duration - _windTail;
     if (!_movieReady || last <= Duration.zero) return; // nothing to wind yet
+    _cancelNext();
     if (to > last) to = last;
     if (to < Duration.zero) to = Duration.zero;
     setState(() => _windTarget = to);
@@ -2139,7 +2145,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   }
 
   void _onFilmEnd() {
-    if (_movieEnded || !_movieReady) return;
+    if (_movieEnded || !_movieReady || !mounted || exiting) return;
     _movieEnded = true;
     _savePlace();
     if (_hasNext) {

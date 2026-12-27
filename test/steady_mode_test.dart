@@ -280,6 +280,34 @@ void main() {
     });
   });
 
+  testWidgets('a film just gets a bigger reserve in the player', (t) async {
+    for (final (steady, least, most) in [(false, 20, 40), (true, 40, 60)]) {
+      exo.start();
+      await t.pumpWidget(
+        MaterialApp(
+          home: Player(
+            channel: channel(1)..mediaType = MediaType.movie,
+            settings: Settings(
+              resumePlayback: false,
+              epgUrl: '',
+              extendedArchive: false,
+              inactivityMinutes: 0,
+              steadyMode: steady,
+            ),
+          ),
+        ),
+      );
+      await wait(t, 3);
+      expect(exo.playing, isTrue);
+      expect(exo.loads.last.url, address(1));
+      expect(keeper.opened, isEmpty);
+      expect(exo.current.buffering!.minBufferMs, least * 1000);
+      // A minute of 4K is 120 MB, and old boxes have little more than that.
+      expect(exo.current.buffering!.maxBufferMs, most * 1000);
+      await close(t);
+    }
+  });
+
   testWidgets('asleep nothing is kept, awake it starts at the live edge', (
     t,
   ) async {
