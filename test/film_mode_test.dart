@@ -551,16 +551,28 @@ void main() {
       await close(t);
     });
 
-    testWidgets('titles wound past are offered to be skipped next', (t) async {
+    testWidgets('titles wound past twice are offered to be skipped', (t) async {
       final kept = <Intro?>[];
       await open(t, films: 3, season: Season(onIntro: kept.add));
-      await wait(t, 30);
-      expect(find.textContaining('Skip intro'), findsNothing);
-      final from = at;
-      await press(t, [right, right, right, right, right, right]);
-      await wait(t, 20);
+      Future<int> windPast() async {
+        while (at < 34) {
+          await wait(t, 0.5);
+          expect(find.textContaining('Skip intro'), findsNothing);
+        }
+        final from = at;
+        await press(t, [right, right, right, right, right, right]);
+        await wait(t, 20);
+        return from;
+      }
+
+      final from = await windPast();
       expect(kept.single!.from, closeTo(from, 1));
       expect(kept.single!.to, closeTo(from + 60, 1));
+      expect(kept.single!.sure, isFalse);
+      await press(t, [LogicalKeyboardKey.mediaTrackNext]);
+      await wait(t, 3);
+      await windPast(); // nothing was offered here yet
+      expect(kept.last!.sure, isTrue);
 
       await press(t, [LogicalKeyboardKey.mediaTrackNext]);
       await wait(t, 12);
@@ -569,16 +581,16 @@ void main() {
       expect(find.textContaining('Skip intro'), findsOneWidget);
       await press(t, [ok]);
       await wait(t, 2);
-      expect(at, inInclusiveRange(kept.single!.to, kept.single!.to + 4));
+      expect(at, inInclusiveRange(kept.last!.to, kept.last!.to + 4));
       expect(find.textContaining('Skip intro'), findsNothing);
       expect(exo.playing, isTrue);
       await wait(t, 20);
-      expect(kept, hasLength(1)); // the skip itself teaches nothing
+      expect(kept, hasLength(2)); // the skip itself teaches nothing
       await close(t);
     });
 
     testWidgets('the offer steps aside for the buttons', (t) async {
-      await open(t, films: 2, season: const Season(intro: Intro(14, 90)));
+      await open(t, films: 2, season: const Season(intro: Intro(14, 90, 9, sure: true)));
       await wait(t, 6);
       expect(find.textContaining('Skip intro'), findsOneWidget);
       await press(t, [right]); // winding by hand

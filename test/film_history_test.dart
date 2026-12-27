@@ -117,10 +117,11 @@ void main() {
 
   test('the titles belong to the season, and outlive an episode', () async {
     await on(now, () async {
-      await MediaRecent.intro(1, const Intro(65, 125));
+      await MediaRecent.intro(1, const Intro(65, 125, 102, sure: true));
       await MediaRecent.opened(season(1), episode: 103, title: 'Episode 3');
       final list = await MediaRecent.load();
       expect(list.first.intro!.to, 125);
+      expect(list.first.intro!.sure, isTrue);
       expect(list.last.intro, isNull);
       await MediaRecent.intro(1, null);
       expect((await MediaRecent.load()).first.intro, isNull);
@@ -131,7 +132,7 @@ void main() {
     await on(now, () async {
       await Future.wait([
         for (var i = 10; i < 20; i++) MediaRecent.opened(season(i)),
-        MediaRecent.intro(1, const Intro(5, 95)),
+        MediaRecent.intro(1, const Intro(5, 95, 102)),
       ]);
       final list = await MediaRecent.load();
       expect(list, hasLength(12));

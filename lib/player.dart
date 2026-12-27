@@ -1030,7 +1030,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       return;
     }
     if (_isMovie) {
-      widget.season?.onEpisode?.call(_ch);
+      _openedEpisode();
       try {
         _moviePos = await _savedPlace();
       } catch (_) {}
@@ -1952,6 +1952,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     setState(() => _windTarget = null);
   }
 
+  void _openedEpisode() {
+    _intro?.opened(_ch.id ?? 0);
+    widget.season?.onEpisode?.call(_ch);
+  }
+
   void _skipIntro() {
     final to = _intro?.take();
     if (to == null) return;
@@ -2241,8 +2246,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _movieEnded = false;
     _windFrom = null;
     _offerSkip = false;
-    _intro?.opened();
-    widget.season?.onEpisode?.call(_ch);
+    _openedEpisode();
     await _controller?.pause(); // not the old one while the new one loads
     _userPaused = false;
     final session = _session;
