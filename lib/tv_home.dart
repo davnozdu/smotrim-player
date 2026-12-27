@@ -7,6 +7,7 @@ import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/boot_wait_screen.dart';
 import 'package:open_tv/focus_icon_button.dart';
 import 'package:open_tv/home.dart';
+import 'package:open_tv/media_library.dart';
 import 'package:open_tv/menu_tile.dart';
 import 'package:open_tv/models/autostart_action.dart';
 import 'package:open_tv/models/channel.dart';
@@ -168,6 +169,12 @@ class _TvHomeState extends State<TvHome> {
     Navigator.of(
       context,
     ).push(MaterialPageRoute(builder: (context) => const TvGuide()));
+  }
+
+  void _navMediaLibrary(BuildContext context) {
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (context) => const MediaLibrary()));
   }
 
   void _navSettings(BuildContext context) {
@@ -390,6 +397,20 @@ class _TvHomeState extends State<TvHome> {
                 ),
                 if (!widget.hotelMode)
                   MenuTile(
+                    icon: Icons.movie_filter,
+                    label: s.mediaLibrary,
+                    color: LinearGradient(
+                      colors: [Colors.red.shade800, Colors.deepOrange.shade400],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                    onTap: () => _navMediaLibrary(context),
+                  ),
+                // Force a line break: what to watch above, the account below.
+                if (!widget.hotelMode)
+                  const SizedBox(width: double.infinity),
+                if (!widget.hotelMode)
+                  MenuTile(
                     icon: Icons.how_to_reg,
                     label: s.becomeSubscriber,
                     color: LinearGradient(
@@ -403,9 +424,6 @@ class _TvHomeState extends State<TvHome> {
                           const SubscriptionDialog(becomeSubscriber: true),
                     ),
                   ),
-                // Force a line break so "Renew subscription" starts a new row.
-                if (!widget.hotelMode)
-                  const SizedBox(width: double.infinity),
                 if (!widget.hotelMode)
                   MenuTile(
                     icon: Icons.card_membership,

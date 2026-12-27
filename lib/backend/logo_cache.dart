@@ -15,3 +15,15 @@ class LogoCache {
     ),
   );
 }
+
+/// Posters of the film library, apart from the channel logos: browsing films
+/// must not push the logos out.
+class PosterCache {
+  static final CacheManager instance = CacheManager(
+    Config(
+      'smotrimPosters',
+      stalePeriod: const Duration(days: 14),
+      maxNrOfCacheObjects: 400,
+    ),
+  );
+}

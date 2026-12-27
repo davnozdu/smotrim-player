@@ -10,6 +10,7 @@ import 'package:open_tv/bottom_nav.dart';
 import 'package:open_tv/category_settings.dart';
 import 'package:open_tv/channel_picker.dart';
 import 'package:open_tv/confirm_delete.dart';
+import 'package:open_tv/media_library.dart';
 import 'package:open_tv/models/autostart_action.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/filters.dart';
@@ -871,6 +872,18 @@ class _SettingsState extends State<SettingsView> {
                       settings.epgUrl.isEmpty ? s.notSet : settings.epgUrl,
                     ),
                     onTap: () async => await _showEpgUrlDialog(),
+                  ),
+                  // Also the way in on a phone, which has no tile menu.
+                  ListTile(
+                    leading: const Icon(Icons.movie_filter),
+                    title: Text(s.mediaLibraryBeta),
+                    subtitle: Text(s.mediaLibrarySub),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) => const MediaLibrary(),
+                      ),
+                    ),
                   ),
                   ListTile(
                     leading: const Icon(Icons.password),
