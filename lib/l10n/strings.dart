@@ -314,11 +314,6 @@ class S {
     'Медиатека доступна по подписке Smotrim.cz',
     'Медіатека доступна за підпискою Smotrim.cz',
   );
-  String get offerLapsedTitle => _t(
-    'Your Smotrim.cz subscription is not active',
-    'Подписка Smotrim.cz не активна',
-    'Підписка Smotrim.cz не активна',
-  );
   String get offerChannels => _t(
     'More than 4000 channels in Russian, Ukrainian and other languages',
     'Больше 4000 каналов на русском, украинском и других языках',

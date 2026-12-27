@@ -62,11 +62,23 @@ void main() {
       expect((await login('22222$i'))!.code, RestoreError.badCredentials);
     }
     expect(await login('111111'), isNull);
-    expect(await Subscriber.status(), Subscription.active);
     // And forgotten.
     for (var i = 0; i < 4; i++) {
       expect((await login('22222$i'))!.code, RestoreError.badCredentials);
     }
+  });
+
+  test('one right login makes a subscriber for good', () async {
+    Future<bool> isOne() async {
+      final db = await DbFactory.db;
+      await db.execute('DELETE FROM sources');
+      return Subscriber.isOne();
+    }
+
+    await login('222222');
+    expect(await isOne(), isFalse);
+    await login('111111');
+    expect(await isOne(), isTrue);
   });
 
   test('then one has to wait, longer every time', () async {

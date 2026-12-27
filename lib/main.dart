@@ -7,9 +7,9 @@ import 'package:form_builder_validators/form_builder_validators.dart';
 import 'package:open_tv/l10n/app_lang.dart';
 import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
-import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
+import 'package:open_tv/backend/subscriber.dart';
 import 'package:open_tv/backend/updater.dart';
 import 'package:open_tv/home.dart';
 import 'package:open_tv/models/custom_shortcut.dart';
@@ -30,7 +30,7 @@ Future<void> main() async {
     ..maximumSizeBytes = 48 << 20 // ~48 MB
     ..maximumSize = 300;
   final hasSources = await Sql.hasSources();
-  final offer = await PortalSync.offerAtStart();
+  final offer = await Subscriber.seesOffers();
   final settings = await SettingsService.getSettings();
   final hasTouchScreen = await Utils.hasTouchScreen();
   final isTV = await DeviceDetector.isTV();
@@ -44,7 +44,6 @@ Future<void> main() async {
       isTV: isTV,
     ),
   );
-  PortalSync.keepAsking();
   if (Platform.isAndroid) {
     // Keep the native boot-receiver flag in sync with the stored setting.
     LaunchBridge.setAutostartEnabled(settings.autostartOnBoot);
@@ -56,7 +55,7 @@ Future<void> main() async {
 
 class MyApp extends StatelessWidget {
   final bool skipSetup;
-  // Our service is offered before anything else (see [PortalSync]).
+  // Our service is offered before anything else (see [Subscriber]).
   final bool offer;
   final Settings settings;
   final bool hasTouchScreen;
