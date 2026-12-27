@@ -818,6 +818,11 @@ class S {
   );
   String get mediaSearch => _t('Search', 'Поиск', 'Пошук');
   String get mediaGenre => _t('Genre', 'Жанр', 'Жанр');
+  String get mediaNoKey => _t(
+    'Contact your dealer for activation',
+    'Обратитесь к дилеру для активации',
+    'Зверніться до дилера для активації',
+  );
   String get mediaRefused => _t(
     'The film library is not available for your subscription. Contact support.',
     'Медиатека недоступна для вашей подписки. Обратитесь в поддержку.',

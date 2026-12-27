@@ -59,6 +59,14 @@ class _MediaLibraryState extends State<MediaLibrary> {
     if (portal == null) {
       try {
         portal = await MediaPortal.saved();
+        if (portal == null) {
+          // The key may have been given out a minute ago.
+          await PortalSync.refresh().timeout(
+            const Duration(seconds: 5),
+            onTimeout: () {},
+          );
+          portal = await MediaPortal.saved();
+        }
       } catch (_) {}
     }
     if (!mounted) return;
@@ -259,7 +267,7 @@ class _MediaLibraryState extends State<MediaLibrary> {
             : _portal == null
             ? _Message(
                 icon: Icons.lock_outline,
-                text: s.mediaRefused,
+                text: s.mediaNoKey,
                 action: s.mediaRetry,
                 onAction: _renewKey,
               )

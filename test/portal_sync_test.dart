@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:open_tv/backend/portal_sync.dart';
+import 'package:open_tv/media_library.dart';
 import 'package:open_tv/tv_home.dart';
 
 const portal = 'portal::[key:abc-123]http://portal.example/api/v1/';
@@ -103,23 +104,35 @@ void main() {
     });
   });
 
-  testWidgets('the menu shows the library only to those who have it', (t) async {
+  testWidgets('the menu: two rows of four', (t) async {
     t.view.physicalSize = const Size(1920, 1080);
     t.view.devicePixelRatio = 2;
     addTearDown(t.view.reset);
     await t.pumpWidget(const MaterialApp(home: TvHome()));
     await t.pump();
-    expect(find.text('Films'), findsNothing);
-    double top(String label) => t.getTopLeft(find.text(label)).dy;
-    Matcher level(String label) => closeTo(top(label), 5); // same row
-    expect(top('Become a subscriber'), level('Channels'));
-
-    PortalSync.available.value = true;
-    await t.pump();
-    expect(find.text('Films'), findsOneWidget);
-    expect(top('Films'), level('Channels'));
-    expect(top('Become a subscriber'), level('Settings'));
+    Offset at(String label) => t.getCenter(find.text(label));
+    const rows = [
+      ['Channels', 'Guide', 'Favorites', 'Films'],
+      ['Become a subscriber', 'Renew subscription', 'History', 'Settings'],
+    ];
+    for (final row in rows) {
+      for (var i = 0; i < 4; i++) {
+        expect(at(row[i]).dy, closeTo(at(row.first).dy, 5), reason: row[i]);
+        if (i > 0) expect(at(row[i]).dx, greaterThan(at(row[i - 1]).dx));
+      }
+    }
+    expect(at('Settings').dy, greaterThan(at('Films').dy + 50));
     await t.pumpWidget(const SizedBox());
-    await t.pump(const Duration(seconds: 1)); // the marquee's last timer
+    await t.pump(const Duration(seconds: 9)); // the marquee, the key's timer
+  });
+
+  testWidgets('the library without a key says so', (t) async {
+    await t.pumpWidget(const MaterialApp(home: MediaLibrary()));
+    for (var i = 0; i < 10; i++) {
+      await t.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.text('Contact your dealer for activation'), findsOneWidget);
+    expect(find.text('Try again'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
   });
 }

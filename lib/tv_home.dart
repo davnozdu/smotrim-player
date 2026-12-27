@@ -45,7 +45,6 @@ class _TvHomeState extends State<TvHome> {
   @override
   void initState() {
     super.initState();
-    PortalSync.available.addListener(_onPortal);
     PortalSync.load();
     // After the start, so as not to hold up a channel that opens by itself; and
     // now and then, because a box may keep the app running for weeks.
@@ -61,13 +60,8 @@ class _TvHomeState extends State<TvHome> {
 
   @override
   void dispose() {
-    PortalSync.available.removeListener(_onPortal);
     _portalTimer?.cancel();
     super.dispose();
-  }
-
-  void _onPortal() {
-    if (mounted) setState(() {});
   }
 
   // Loads settings once, then runs identity init and the autostart/resume flow
@@ -319,7 +313,6 @@ class _TvHomeState extends State<TvHome> {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
-    final films = PortalSync.available.value && !widget.hotelMode;
     // In hotel mode every tile reveals the PIN unlock on a long press (hold OK).
     final VoidCallback? unlock = widget.hotelMode ? _openHotelUnlock : null;
     return PopScope(
@@ -422,10 +415,8 @@ class _TvHomeState extends State<TvHome> {
                   ),
                   onLongPress: unlock,
                 ),
-                // Only for those who have one.
-                if (films)
+                if (!widget.hotelMode)
                   MenuTile(
-                    key: const ValueKey('films'),
                     icon: Icons.movie_filter,
                     label: s.mediaLibrary,
                     color: LinearGradient(
@@ -435,8 +426,8 @@ class _TvHomeState extends State<TvHome> {
                     ),
                     onTap: () => _navMediaLibrary(context),
                   ),
-                // Force a line break after the fourth tile, whichever it is.
-                if (films) const SizedBox(width: double.infinity),
+                // Two rows of four.
+                const SizedBox(width: double.infinity),
                 if (!widget.hotelMode)
                   MenuTile(
                     icon: Icons.how_to_reg,
@@ -452,8 +443,6 @@ class _TvHomeState extends State<TvHome> {
                           const SubscriptionDialog(becomeSubscriber: true),
                     ),
                   ),
-                if (!films && !widget.hotelMode)
-                  const SizedBox(width: double.infinity),
                 if (!widget.hotelMode)
                   MenuTile(
                     icon: Icons.card_membership,
