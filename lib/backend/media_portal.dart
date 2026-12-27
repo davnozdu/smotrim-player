@@ -22,6 +22,9 @@ class MediaPortal {
     : _client = client ?? http.Client();
 
   static const settingKey = 'mediaPortal';
+  // Typed in on this device. Our server knows nothing of it, so what the server
+  // says does not touch it; a key from the server goes first.
+  static const manualKey = 'mediaPortalManual';
   static const _timeout = Duration(seconds: 12);
 
   /// Reads the line the provider hands out: `portal::[key:KEY]http://host/path`.
@@ -38,7 +41,8 @@ class MediaPortal {
   }
 
   static Future<MediaPortal?> saved() async =>
-      parse(await Sql.getSetting(settingKey));
+      parse(await Sql.getSetting(settingKey)) ??
+      parse(await Sql.getSetting(manualKey));
 
   void close() => _client.close();
 

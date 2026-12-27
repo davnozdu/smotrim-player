@@ -650,6 +650,13 @@ class S {
     'Если канал завис или долго грузится — включить самый лёгкий поток',
     'Якщо канал завис або довго вантажиться — увімкнути найлегший потік',
   );
+  String get steadyMode =>
+      _t('Steady mode (beta)', 'Стабильный режим (бета)', 'Стабільний режим (бета)');
+  String get steadyModeSub => _t(
+    'For a bad connection: a bigger reserve of video. Live channels run about half a minute later',
+    'Для плохого интернета: больше запас видео. Эфир отстаёт примерно на полминуты больше',
+    'Для поганого інтернету: більший запас відео. Ефір відстає приблизно на пів хвилини більше',
+  );
   String get autostartMenu => _t('Menu', 'Меню', 'Меню');
   String get autostartLast =>
       _t('Last channel', 'Последний канал', 'Останній канал');
@@ -822,6 +829,12 @@ class S {
     'Contact your dealer for activation',
     'Обратитесь к дилеру для активации',
     'Зверніться до дилера для активації',
+  );
+  String get mediaEnterKey => _t('Enter key', 'Ввести ключ', 'Ввести ключ');
+  String get mediaBadKey => _t(
+    'This is not a film library key',
+    'Это не похоже на ключ медиатеки',
+    'Це не схоже на ключ медіатеки',
   );
   String get mediaRefused => _t(
     'The film library is not available for your subscription. Contact support.',

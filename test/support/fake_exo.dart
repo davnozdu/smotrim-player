@@ -7,6 +7,7 @@ import 'package:better_player_plus/src/video_player/video_player_platform_interf
 import 'package:clock/clock.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:open_tv/backend/stream_keeper.dart';
 
 /// What the line to the provider is doing.
 enum Net {
@@ -89,13 +90,15 @@ class FakeExo extends VideoPlayerPlatform {
   void _step() {
     for (final p in alive.toList()) {
       if (p.url == null || p.failed) continue;
+      // The keeper on this very device answers whatever the line is doing.
+      final kept = p.url!.startsWith(FakeKeeper.base);
       if (net == Net.slow && !p.ready) {
         p.waitingSince ??= clock.now();
         if (clock.now().difference(p.waitingSince!).inSeconds < 6) continue;
         p.buffered += const Duration(milliseconds: 100);
         if (p.buffered < const Duration(milliseconds: 2500)) continue;
       }
-      if (net == Net.blackhole) {
+      if (net == Net.blackhole && !kept) {
         p.lostRequestUntil = clock.now().add(const Duration(seconds: 8));
       }
       final waitsForTimeout =
@@ -134,7 +137,9 @@ class FakeExo extends VideoPlayerPlatform {
           p.waitingSince = clock.now();
           p.events.add(VideoEvent(eventType: VideoEventType.bufferingStart, key: null));
         }
-        final gaveUp = net == Net.blackhole || p.hung || waitsForTimeout
+        final gaveUp = kept && p.ready
+            ? const Duration(minutes: 10)
+            : net == Net.blackhole || p.hung || waitsForTimeout
             ? const Duration(seconds: 35)
             : const Duration(seconds: 3);
         if (clock.now().difference(p.waitingSince!) >= gaveUp) {
@@ -225,6 +230,38 @@ class FakeExo extends VideoPlayerPlatform {
   Future<void> setMixWithOthers(int? textureId, bool mixWithOthers) async {}
   @override
   Widget buildView(int? textureId) => const SizedBox.expand();
+}
+
+/// Hands out addresses on this device and knows when the line is down.
+class FakeKeeper extends StreamKeeper {
+  FakeKeeper(this.exo);
+  final FakeExo exo;
+  static const base = 'http://127.0.0.1:1/';
+
+  final opened = <({String url, bool again})>[];
+  String? open_;
+  bool broken = false;
+  final unfit = <String>{};
+
+  @override
+  bool isUnfit(String url) => unfit.contains(url);
+  @override
+  bool get troubled => open_ != null && exo.net != Net.up;
+  @override
+  Future<String> open(
+    String url,
+    Map<String, String> headers, {
+    bool again = false,
+  }) async {
+    if (broken) throw const SocketException('no server');
+    opened.add((url: url, again: again));
+    return open_ = '$base${opened.length}/live.m3u8';
+  }
+
+  @override
+  void close(String address) {
+    if (address == open_) open_ = null;
+  }
 }
 
 /// Side requests (the plugin's own playlist prefetch, the archive probe) find

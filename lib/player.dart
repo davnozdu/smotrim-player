@@ -15,6 +15,7 @@ import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/same_channel.dart';
 import 'package:open_tv/backend/sql.dart';
+import 'package:open_tv/backend/stream_keeper.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/channel_http_headers.dart';
 import 'package:open_tv/models/id_data.dart';
@@ -56,6 +57,10 @@ class Player extends StatefulWidget {
 class _PlayerState extends State<Player> with WidgetsBindingObserver {
   BetterPlayerController? _controller;
   BetterPlayerDataSource? _dataSource;
+  // The provider's address of what is playing, and ours for it while the
+  // keeper stands in between ("steady mode", see [StreamKeeper]).
+  String? _source;
+  String? _kept;
   bool exiting = false;
   // Inactivity "still watching?" + sleep/wake handling.
   Timer? _inactivityTimer;
@@ -207,6 +212,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   static const _idleRetryDelay = Duration(seconds: 10);
   static const _idleAfterAttempts = 30;
   static const _hostProbeEvery = Duration(seconds: 2);
+  // With the keeper at work a stream is only loaded anew after this long.
+  static const _keeperPatience = Duration(seconds: 60);
+  // So many failed tries in a row, and the channel is played without it.
+  static const _keeperTries = 2;
   static const _zapSettle = Duration(milliseconds: 350);
   // A held-down channel key repeats 20 times a second; nobody can read that.
   static const _zapRepeat = Duration(milliseconds: 150);
@@ -569,6 +578,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _stopHostProbe();
       _pausedAt ??= clock.now();
       _controller?.pause();
+      if (_kept != null) {
+        // Nobody watches: the provider's stream is not held for nothing.
+        _letGo();
+        _streamDead = true;
+      }
     } else if (state == AppLifecycleState.resumed) {
       // Read before clearing _backgrounded: the time spent asleep must not
       // count as archive played.
@@ -675,6 +689,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (_userPaused || _backgrounded) return;
     // Nothing has been set up yet — nothing to watch over.
     if (_dataSource == null) return;
+    if (_kept != null && StreamKeeper.instance.isUnfit(_source!)) {
+      _setup(_source!, true); // nothing for the keeper: directly, then
+      return;
+    }
     final video = _controller?.videoPlayerController;
     final value = video?.value;
     if (video == null || value == null) return;
@@ -728,6 +746,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       return;
     }
     if (_retryTimer != null) return; // already being dealt with
+    if (_keeperOnIt) {
+      _lastData = now;
+      if (now.difference(_lastProgress) >= _freezeLimit) _markLost();
+      return;
+    }
     // Picture frozen but data still arriving: a rebuffer on a slow line.
     // ExoPlayer resumes by itself once enough is in; rebuilding the stream now
     // would throw away everything downloaded so far and start from zero —
@@ -750,6 +773,47 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       dead = frozen >= limit && starved >= _starveLimit;
     }
     if (dead) _reconnectNow();
+  }
+
+  // The provider is out of reach, and the keeper is trying to get through. The
+  // player goes on by itself where it stopped as soon as that succeeds; to load
+  // the stream anew would only cost time.
+  bool get _keeperOnIt =>
+      _kept != null &&
+      _progressSinceSetup &&
+      _retryTimer == null &&
+      StreamKeeper.instance.troubled &&
+      clock.now().difference(_lastProgress) < _keeperPatience;
+
+  // Our address for [url], if the keeper is to stand in between.
+  Future<String?> _keep(
+    String url,
+    Map<String, String> headers,
+    bool live,
+    bool again,
+  ) async {
+    if (!widget.settings.steadyMode ||
+        !live ||
+        !_isLive ||
+        _archiveMode ||
+        _reconnectAttempts > _keeperTries ||
+        _formatOf(url) != BetterPlayerVideoFormat.hls ||
+        StreamKeeper.instance.isUnfit(url)) {
+      return null;
+    }
+    try {
+      return await StreamKeeper.instance
+          .open(url, headers, again: again)
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _letGo() {
+    final kept = _kept;
+    _kept = null;
+    if (kept != null) StreamKeeper.instance.close(kept);
   }
 
   void _cancelRetry() {
@@ -814,7 +878,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         return;
       }
       // Rebuild via _setup so the (possibly grown) auto-buffer applies.
-      await _setup(ds.url, ds.liveStream ?? false);
+      await _setup(_source ?? ds.url, ds.liveStream ?? false, again: true);
     } catch (_) {
       _scheduleReconnect();
     }
@@ -839,7 +903,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // and waiting out a retry pause or a hung request then is time wasted. A
   // server that answers but has no stream is left to the ordinary retries.
   Future<void> _probeHost() async {
-    final uri = Uri.tryParse(_dataSource?.url ?? '');
+    final uri = _dataSource == null ? null : Uri.tryParse(_source ?? '');
     if (_hostProbing || uri == null || uri.host.isEmpty || uri.port == 0) {
       return;
     }
@@ -868,7 +932,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (!mounted || exiting || _hostTimer == null) return;
     final back = up && _hostUp == false;
     if (_hostUp != up) setState(() => _hostUp = up);
-    if (!back || !_lost) return;
+    if (!back || !_lost || _keeperOnIt) return;
     _reconnectAttempts = 0; // a fresh start: quick tries again
     // A load that began a moment ago already goes over the living network.
     final fresh =
@@ -923,17 +987,23 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   // Hands [url] to the player. Returns as soon as that is done; for a film,
   // once it is loaded and at the right place. Failures are retried from here.
-  Future<void> _setup(String url, bool live) async {
+  // [again]: the same stream once more, not a new wish of the viewer's.
+  Future<void> _setup(String url, bool live, {bool again = false}) async {
     final load = ++_loadId;
     _dataSource = null; // an error of the old stream no longer matters
     _cancelRetry();
     final hdr = await _channelHeaders();
     // The user may have zapped away while the headers were being read.
     if (!mounted || exiting || load != _loadId) return;
+    final kept = await _keep(url, hdr, live, again);
+    if (!mounted || exiting || load != _loadId) return;
+    if (kept == null) _letGo();
+    _kept = kept;
+    _source = url;
     final buffering = _bufferingConfig();
     final ds = BetterPlayerDataSource(
       BetterPlayerDataSourceType.network,
-      url,
+      kept ?? url,
       liveStream: live,
       headers: hdr.isNotEmpty ? hdr : null,
       bufferingConfiguration: buffering,
@@ -1044,7 +1114,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   }
 
   BetterPlayerBufferingConfiguration _bufferingConfig() {
-    if (widget.settings.lowLatency && _isLive && !_archiveMode) {
+    if (widget.settings.lowLatency &&
+        _isLive &&
+        !_archiveMode &&
+        _kept == null) {
       return const BetterPlayerBufferingConfiguration(
         minBufferMs: 5000,
         maxBufferMs: 15000,
@@ -2321,6 +2394,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _zapTimer?.cancel();
     _cancelRetry();
     _stopHostProbe();
+    _letGo();
     _focusNode.dispose();
     _controller?.removeEventsListener(_onEvent); // dispose() pauses it first
     _controller?.dispose(forceDispose: true);

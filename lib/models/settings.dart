@@ -28,6 +28,8 @@ class Settings {
   int inactivityMinutes;
   // When a channel hangs, go to another stream of it without asking.
   bool autoSwitchStream;
+  // Keep a reserve of the live stream for a bad line (see StreamKeeper).
+  bool steadyMode;
   // Resume the last channel if the box was turned off while watching it.
   bool resumePlayback;
   // Launch the app automatically after the device boots.
@@ -67,6 +69,7 @@ class Settings {
     Map<String, String>? categoryPins,
     this.inactivityMinutes = 180, // default: 3 hours
     this.autoSwitchStream = false,
+    this.steadyMode = false,
     this.resumePlayback = true,
     this.autostartOnBoot = false,
     this.autostartAction = AutostartAction.menu,

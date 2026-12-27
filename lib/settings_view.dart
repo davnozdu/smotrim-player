@@ -829,6 +829,18 @@ class _SettingsState extends State<SettingsView> {
                     ),
                   ),
                   ListTile(
+                    leading: const Icon(Icons.shield_outlined),
+                    title: Text(s.steadyMode),
+                    subtitle: Text(s.steadyModeSub),
+                    trailing: Switch(
+                      value: settings.steadyMode,
+                      onChanged: (bool value) {
+                        setState(() => settings.steadyMode = value);
+                        updateSettings();
+                      },
+                    ),
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.play_circle_outline),
                     title: Text(s.resumePlayback),
                     subtitle: Text(s.resumePlaybackSub),
