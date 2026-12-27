@@ -4,7 +4,8 @@ import 'package:open_tv/models/channel.dart';
 
 /// Another stream of a channel. [exact]: the names differ in quality marks
 /// only ("НТВ" / "НТВ HD orig"), so it is certainly the same channel.
-typedef SameStream = ({Channel channel, bool exact});
+/// [quality] grows with the weight of the stream, see [StreamName].
+typedef SameStream = ({Channel channel, bool exact, int quality});
 
 /// A channel name taken apart. "Россия 1 +4 (Томск) HD 50" is the core
 /// "россия1", number "1", shift 4, region "томск", quality 3.
@@ -149,6 +150,7 @@ Future<List<SameStream>> sameChannelStreams(
     return byScore != 0 ? byScore : a.quality.compareTo(b.quality);
   });
   return [
-    for (final f in found.take(limit)) (channel: f.channel, exact: f.score == 2),
+    for (final f in found.take(limit)) 
+      (channel: f.channel, exact: f.score == 2, quality: f.quality),
   ];
 }

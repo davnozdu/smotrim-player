@@ -34,7 +34,10 @@ class _RowItem extends _Item {
 /// Plex-style TV guide grid: channels grouped by category as rows, time across
 /// the top, programmes as blocks. D-pad navigates cells; OK plays (live/archive).
 class TvGuide extends StatefulWidget {
-  const TvGuide({super.key});
+  /// Replaces the database, for tests.
+  @visibleForTesting
+  final Future<(Settings, List<Channel>)> Function()? loadChannels;
+  const TvGuide({super.key, this.loadChannels});
 
   @override
   State<TvGuide> createState() => _TvGuideState();
@@ -61,6 +64,9 @@ class _TvGuideState extends State<TvGuide> {
   List<int> _navRows = []; // indices in _items that are channel rows
   int _sel = 0; // index into _navRows
   int _col = 0;
+  // The moment the cursor stays at while it moves between channels; null = now.
+  DateTime? _at;
+  List<Channel> _channels = [];
   bool _loading = true;
   // Programme data still on its way while the channel list is already usable.
   bool _guideLoading = true;
@@ -76,6 +82,13 @@ class _TvGuideState extends State<TvGuide> {
     if (_navRows.isEmpty || _sel < 0 || _sel >= _navRows.length) return null;
     final item = _items[_navRows[_sel]];
     return item is _RowItem ? item.row : null;
+  }
+
+  /// The programme under the cursor.
+  @visibleForTesting
+  String? get focusedTitle {
+    final programs = _curRow?.programs ?? const [];
+    return _col < programs.length ? programs[_col].title : null;
   }
 
   @override
@@ -105,6 +118,7 @@ class _TvGuideState extends State<TvGuide> {
       return KeyEventResult.ignored;
     };
     _load();
+    epgRevision.addListener(_onNewGuide);
     _clock = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted && !_loading) setState(() {});
     });
@@ -133,6 +147,7 @@ class _TvGuideState extends State<TvGuide> {
 
   @override
   void dispose() {
+    epgRevision.removeListener(_onNewGuide);
     _debounce?.cancel();
     _clock?.cancel();
     _h.dispose();
@@ -144,30 +159,33 @@ class _TvGuideState extends State<TvGuide> {
     super.dispose();
   }
 
+  static Future<(Settings, List<Channel>)> _fromDatabase() async {
+    final settings = await SettingsService.getSettings();
+    final sources = await Sql.getEnabledSourcesMinimal();
+    final channels = await Sql.getLivestreams(
+      sources.map((x) => x.id).toList(),
+    );
+    return (settings, channels);
+  }
+
+  String get _epgUrl =>
+      _settings.extendedArchive ? archiveEpgUrl : _settings.epgUrl.trim();
+
   Future<void> _load() async {
     await Error.tryAsyncNoLoading(() async {
       await ArchiveStatus.ensureLoaded();
-      _settings = await SettingsService.getSettings();
-      final sources = await Sql.getEnabledSourcesMinimal();
-      final channels = await Sql.getLivestreams(
-        sources.map((x) => x.id).toList(),
-      );
-      // 1) Channels go up straight away. The guide itself is a 40 MB feed that
-      //    takes tens of seconds to fetch and parse on a TV box; the screen must
-      //    not be a mute spinner until then — it would read as a hang.
-      _applyGuide(const <String, List<EpgProgram>>{}, channels);
-      final epgUrl = _settings.extendedArchive
-          ? archiveEpgUrl
-          : _settings.epgUrl.trim();
-      // 2) Whatever is already parsed (memory, or the copy a previous run left
-      //    on disk) fills the grid in.
-      final warm = await fetchAllPrograms(epgUrl, cachedOnly: true);
-      if (warm.isNotEmpty) _applyGuide(warm, channels);
-      // 3) Then the shared fetch: it returns the disk copy when one exists and
+      final (settings, channels) =
+          await (widget.loadChannels ?? _fromDatabase)();
+      _settings = settings;
+      _channels = channels;
+      // 1) Channels go up straight away, with whatever is parsed already. The
+      //    guide itself is a 40 MB feed that takes tens of seconds to fetch and
+      //    parse on a TV box; the screen must not be a mute spinner until then —
+      //    it would read as a hang.
+      _applyGuide(await fetchAllPrograms(_epgUrl, cachedOnly: true));
+      // 2) Then the shared fetch: it returns the disk copy when one exists and
       //    refreshes a stale one in the background, so this is usually instant.
-      final programsByName = await fetchAllPrograms(epgUrl);
-      _applyGuide(programsByName, channels);
-      if (mounted) setState(() => _guideLoading = false);
+      _applyGuide(await fetchAllPrograms(_epgUrl));
     }, context);
     if (mounted && (_loading || _guideLoading)) {
       setState(() {
@@ -177,20 +195,24 @@ class _TvGuideState extends State<TvGuide> {
     }
   }
 
-  // Builds the rows for [channels] from a guide and swaps them in. Called once
-  // with the cached guide and once more when the fresh one arrives; focus and
-  // the search box survive the second call.
-  void _applyGuide(
-    Map<String, List<EpgProgram>> programsByName,
-    List<Channel> channels,
-  ) {
+  // A newer guide came in while an older one was on screen.
+  Future<void> _onNewGuide() async {
+    if (_loading || _guideLoading) return; // [_load] is about to show it
+    final guide = await fetchAllPrograms(_epgUrl, cachedOnly: true);
+    if (guide.isNotEmpty) _applyGuide(guide);
+  }
+
+  // Builds the rows from a guide and swaps them in. Called with the cached guide
+  // and again when a newer one arrives; the channel under the cursor, its place
+  // in time and the search survive that.
+  void _applyGuide(Map<String, List<EpgProgram>> programsByName) {
     if (!mounted) return;
     // The EPG fetch is also what measures the device's clock error, so
     // re-align the window now that it is known — on a box with a bad clock
     // the window built in initState would be off by that much.
     _computeWindow();
     final rows = <_GuideRow>[];
-    for (final c in channels) {
+    for (final c in _channels) {
       // Skip channels in hidden or PIN-locked (parental) categories — the
       // Guide has no per-row unlock, so locked content stays out of it.
       if (_settings.hiddenCategories.contains(c.group)) continue;
@@ -198,32 +220,29 @@ class _TvGuideState extends State<TvGuide> {
       // Keep only what the grid can actually show. With the extended archive
       // the guide holds a week of past programmes per channel; without this
       // every row would build ~150 off-screen blocks at negative offsets.
-      final progs = epgProgramsFor(programsByName, c.name)
-          .where(
-            (p) => p.stop.isAfter(_windowStart) && p.start.isBefore(_windowEnd),
-          )
-          .toList();
+      final progs = epgProgramsBetween(
+        epgProgramsFor(programsByName, c.name),
+        _windowStart,
+        _windowEnd,
+      );
       rows.add(_GuideRow(c, progs));
     }
     rows.sort((a, b) {
       final g = (a.channel.group ?? '').compareTo(b.channel.group ?? '');
       return g != 0 ? g : a.channel.name.compareTo(b.channel.name);
     });
-    final firstPaint = _loading;
-    // A refresh must not yank the cursor back to the top while the user is
-    // browsing: remember the row/column and put them back afterwards.
-    final prevSel = _sel;
-    final prevCol = _col;
+    final channelId = _curRow?.channel.id;
     setState(() {
       _allRows = rows;
       _buildItems(_searchCtrl.text);
-      if (!firstPaint && _navRows.isNotEmpty) {
-        _sel = prevSel.clamp(0, _navRows.length - 1);
-        _col = prevCol;
-      }
+      final again = _navRows.indexWhere(
+        (i) => (_items[i] as _RowItem).row.channel.id == channelId,
+      );
+      if (channelId != null && again >= 0) _sel = again;
+      _col = _colByTime(_curRow, _at ?? epgNow());
       _loading = false;
     });
-    if (firstPaint) _focusInitial();
+    _focusInitial();
   }
 
   void _buildItems(String query) {
@@ -249,9 +268,7 @@ class _TvGuideState extends State<TvGuide> {
         if (_items[i] is _RowItem) i,
     ];
     _sel = 0;
-    // Start each (re)build on the currently airing programme of the top row, so
-    // the search path behaves the same as the initial load.
-    _col = _colByTime(_curRow, epgNow());
+    _col = _colByTime(_curRow, _at ?? epgNow());
   }
 
   void _focusInitial() {
@@ -270,12 +287,33 @@ class _TvGuideState extends State<TvGuide> {
     return idx < 0 ? 0 : idx;
   }
 
-  // Start time of the currently focused programme (now, if the row is empty) —
-  // used to keep the same time column when moving between channels.
-  DateTime _focusedTime() {
+  // Moves to another programme of the same channel. From then on the cursor stays
+  // at its middle: going by its start, every step up or down could slip into the
+  // programme before, and a few channels further "now" had become an hour ago.
+  void _moveInTime(int delta) {
     final progs = _curRow?.programs ?? const [];
-    if (_col >= 0 && _col < progs.length) return progs[_col].start;
-    return epgNow();
+    final to = _col + delta;
+    if (to < 0 || to >= progs.length) return;
+    final p = progs[to];
+    final now = epgNow();
+    setState(() {
+      _col = to;
+      _at = !p.start.isAfter(now) && p.stop.isAfter(now)
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(
+              (p.startMs + p.stopMs) ~/ 2,
+              isUtc: true,
+            );
+    });
+    _scrollToFocused();
+  }
+
+  void _moveToRow(int delta) {
+    setState(() {
+      _sel += delta;
+      _col = _colByTime(_curRow, _at ?? epgNow());
+    });
+    _scrollToFocused();
   }
 
   void _scrollToFocused() {
@@ -305,41 +343,23 @@ class _TvGuideState extends State<TvGuide> {
     if (_navRows.isEmpty) return KeyEventResult.ignored;
     final k = event.logicalKey;
     if (k == LogicalKeyboardKey.arrowDown) {
-      if (_sel < _navRows.length - 1) {
-        final t = _focusedTime();
-        setState(() {
-          _sel++;
-          _col = _colByTime(_curRow, t); // keep the same time column
-        });
-        _scrollToFocused();
-      }
+      if (_sel < _navRows.length - 1) _moveToRow(1);
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.arrowUp) {
       if (_sel > 0) {
-        final t = _focusedTime();
-        setState(() {
-          _sel--;
-          _col = _colByTime(_curRow, t); // keep the same time column
-        });
-        _scrollToFocused();
+        _moveToRow(-1);
       } else {
         _searchFocus.requestFocus(); // top row -> search box
       }
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.arrowRight) {
-      if (_col < (_curRow?.programs.length ?? 0) - 1) {
-        setState(() => _col++);
-        _scrollToFocused();
-      }
+      _moveInTime(1);
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.arrowLeft) {
-      if (_col > 0) {
-        setState(() => _col--);
-        _scrollToFocused();
-      }
+      _moveInTime(-1);
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.select ||
@@ -401,6 +421,7 @@ class _TvGuideState extends State<TvGuide> {
   void _onSearch(String value) {
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 350), () {
+      _at = null;
       setState(() => _buildItems(value));
       if (_vBody.hasClients) _vBody.jumpTo(0);
       // Align the horizontal scroll with the now-playing column of the top row.
@@ -588,8 +609,8 @@ class _TvGuideState extends State<TvGuide> {
         alignment: Alignment.centerLeft,
         child: Row(
           children: [
-            // Archive state, once the provider has been asked: a small clock when
-            // the channel has one, a crossed calendar when it does not.
+            // How opening a recording went last time: a small clock when it
+            // played, a crossed calendar when it did not.
             if (ArchiveStatus.cached(row.channel) == true)
               const Padding(
                 padding: EdgeInsets.only(right: 6),

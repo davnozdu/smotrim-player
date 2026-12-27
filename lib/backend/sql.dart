@@ -58,8 +58,17 @@ class Sql {
         channel.group,
         channel.catchupDays
       ]);
-      memory['lastChannelId'] =
-          (await tx.get("SELECT last_insert_rowid()")).columnAt(0).toString();
+      // Not last_insert_rowid(): an update leaves it at the channel before, and
+      // the headers read next went to that one.
+      memory['lastChannelId'] = (await tx.get(
+        'SELECT id FROM channels WHERE name = ? AND source_id = ?',
+        [
+          channel.name,
+          channel.sourceId == -1
+              ? int.parse(memory['sourceId']!)
+              : channel.sourceId,
+        ],
+      )).columnAt(0).toString();
     };
   }
 
@@ -217,17 +226,22 @@ class Sql {
 
   // Names of every livestream in the enabled sources. Used to narrow the EPG
   // parse to the channels the user actually has (the feeds carry thousands).
-  static Future<List<String>> getLivestreamNames() async {
+  /// Every live channel's name with the days of archive the provider keeps for
+  /// it (null = the playlist doesn't say).
+  static Future<Map<String, int?>> getArchiveDaysByName() async {
     var db = await DbFactory.db;
     var rows = await db.getAll('''
-        SELECT DISTINCT c.name
+        SELECT c.name, MAX(COALESCE(c.catchup_days, 7))
         FROM channels c
         JOIN sources s ON s.id = c.source_id
         WHERE s.enabled = 1
           AND c.media_type = ${MediaType.livestream.index}
           AND c.name IS NOT NULL
+        GROUP BY c.name
     ''');
-    return rows.map((r) => r.columnAt(0) as String).toList();
+    return {
+      for (final r in rows) r.columnAt(0) as String: r.columnAt(1) as int?,
+    };
   }
 
   static Channel rowToChannel(Row row) {

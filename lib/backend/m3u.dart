@@ -34,7 +34,9 @@ Future<void> processM3U(Source source, bool wipe, [String? path]) async {
   List<ChannelPreserve>? preserve;
   var file = File(
     path!,
-  ).openRead().transform(utf8.decoder).transform(const LineSplitter());
+  ).openRead().transform(const Utf8Decoder(allowMalformed: true)).transform(
+    const LineSplitter(),
+  );
   List<Future<void> Function(SqliteWriteContext, Map<String, String>)>
   statements = [];
   statements.add(Sql.getOrCreateSourceByName(source));
@@ -47,13 +49,14 @@ Future<void> processM3U(Source source, bool wipe, [String? path]) async {
   String? channelGroup;
   ChannelHttpHeaders? headers;
   var httpHeadersSet = false;
+  var channels = 0;
   await for (var line in file) {
     final lineUpper = line.toUpperCase();
     if (lineUpper.startsWith("#EXTINF")) {
       if (channelLine != null &&
           lastLine != null &&
           lastLine.trim().isNotEmpty) {
-        commitChannel(
+        channels += commitChannel(
           channelLine,
           lastLine,
           channelGroup,
@@ -84,8 +87,11 @@ Future<void> processM3U(Source source, bool wipe, [String? path]) async {
     }
   }
   if (channelLine != null && lastLine != null && lastLine.trim().isNotEmpty) {
-    commitChannel(channelLine, lastLine, channelGroup, headers, logoMap, statements);
+    channels += commitChannel(channelLine, lastLine, channelGroup, headers, logoMap, statements);
   }
+  // An overloaded server answers with an empty playlist or a web page. That is
+  // no reason to throw away the channels the viewer has.
+  if (wipe && channels == 0) throw Exception('The playlist has no channels');
   statements.add(Sql.updateGroups());
   if (preserve != null) {
     statements.add(Sql.restorePreserve(preserve));
@@ -97,7 +103,8 @@ Future<void> processM3U(Source source, bool wipe, [String? path]) async {
   invalidateEpgScope();
 }
 
-void commitChannel(
+/// Returns the number of channels added: one, or none if the lines hold none.
+int commitChannel(
   String l1,
   String last,
   String? extGroup,
@@ -107,11 +114,12 @@ void commitChannel(
   statements,
 ) {
   var channel = getChannelFromLines(l1, last, extGroup, logoMap);
-  if (channel == null) return;
+  if (channel == null) return 0;
   statements.add(Sql.insertChannel(channel));
   if (headers != null) {
     statements.add(Sql.insertChannelHeaders(headers));
   }
+  return 1;
 }
 
 MediaType getMediaType(String url) {
@@ -211,18 +219,26 @@ Future<void> processM3UUrl(Source source, bool wipe) async {
 Future<String> downloadM3U(String urlStr) async {
   final url = Uri.parse(urlStr);
   final client = http.Client();
-  final request = http.Request('GET', url);
-  final response = await client.send(request);
-  if (response.statusCode != 200) {
-    throw Exception('Failed to download file: ${response.statusCode}');
+  try {
+    // A dead line has to fail, not to hang the refresh for good.
+    final response = await client
+        .send(http.Request('GET', url))
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to download file: ${response.statusCode}');
+    }
+    final file = File(await Utils.getTempPath("get.m3u"));
+    final sink = file.openWrite();
+    try {
+      await sink.addStream(
+        response.stream.timeout(const Duration(seconds: 30)),
+      );
+    } finally {
+      await sink.close();
+    }
+    return file.path;
+  } finally {
+    client.close();
   }
-  final path = await Utils.getTempPath("get.m3u");
-  final file = File(path);
-  final sink = file.openWrite();
-  await for (var chunk in response.stream) {
-    sink.add(chunk);
-  }
-  await sink.close();
-  client.close();
-  return path;
 }
+

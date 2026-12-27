@@ -1,18 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:http/http.dart' as http;
 import 'package:open_tv/models/channel.dart';
 import 'package:path_provider/path_provider.dart';
 
-/// Whether the provider really keeps an archive for a channel.
+/// Whether a channel's archive played when it was last opened.
 ///
-/// The playlist's `tvg-rec` is only a claim. Channels tagged `tvg-rec="3"` were
-/// measured answering 502 to every archive request, and older playlists carry no
-/// tag at all — so the player asks the provider once per channel (a single ~1 KB
-/// playlist request, the same one playback does anyway) and remembers the
-/// answer. The programme sheet and the guide then show "no archive" instead of
-/// letting the user pick a show that cannot play.
+/// The playlist's `tvg-rec` is only a claim: channels tagged `tvg-rec="3"` were
+/// measured answering 502 to every archive request. So the outcome of opening a
+/// recording is remembered and shown in the programme sheet and the guide.
+///
+/// It is a mark, not a lock: the viewer can always try again. And the provider
+/// is never asked just to find out — every such request counts as one more
+/// stream against the subscriber's limit of two.
 ///
 /// Answers are cached in memory and in a small JSON file, keyed by the stream
 /// URL (the only stable per-channel identity a playlist gives us).
@@ -61,19 +61,12 @@ class ArchiveStatus {
     }
   }
 
-  /// Asks the provider whether the channel's archive plays. Returns null when it
-  /// could not be determined (no network, panel overloaded) — the caller then
-  /// says nothing rather than marking a working channel as archivable-or-not.
-  static Future<bool?> probe(Channel ch) async {
+  /// Notes how opening a recording of [ch] went.
+  static Future<void> remember(Channel ch, bool ok) async {
     final key = _keyFor(ch);
-    if (key.isEmpty) return null;
-    final known = cached(ch);
-    if (known != null) return known;
-    final ok = await _ask(ch);
-    if (ok == null) return null;
+    if (key.isEmpty || cached(ch) == ok) return;
     _mem[key] = _Entry(ok, DateTime.now());
     await _save();
-    return ok;
   }
 
   /// Forget everything — call after a playlist import, since a channel URL may
@@ -86,34 +79,6 @@ class ArchiveStatus {
         if (f.existsSync()) f.deleteSync();
       } catch (_) {}
     }
-  }
-
-  // One archive request an hour back: if the provider keeps anything at all, it
-  // keeps it there too. Depth is not asked for — every channel that answered had
-  // the same 7 days.
-  static Future<bool?> _ask(Channel ch) async {
-    final base = (ch.url ?? '').trim();
-    if (!base.startsWith('http')) return null;
-    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final sep = base.contains('?') ? '&' : '?';
-    final url = '$base${sep}utc=${now - 3600}&lutc=$now';
-    // Two attempts: a 502 also happens when the panel is briefly overloaded, and
-    // a false "no archive" is worse than one extra kilobyte.
-    for (var attempt = 0; attempt < 2; attempt++) {
-      try {
-        final resp = await http
-            .get(Uri.parse(url))
-            .timeout(const Duration(seconds: 8));
-        if (resp.statusCode == 200) return resp.body.contains('#EXTINF');
-        if (resp.statusCode != 502 && resp.statusCode != 504) return false;
-      } catch (_) {
-        // fall through to the retry
-      }
-      if (attempt == 0) {
-        await Future<void>.delayed(const Duration(milliseconds: 1500));
-      }
-    }
-    return null; // unknown — keep whatever was known before
   }
 
   static Future<void> _save() async {

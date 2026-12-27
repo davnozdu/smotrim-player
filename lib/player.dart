@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show min;
 
 import 'package:better_player_plus/better_player_plus.dart';
 import 'package:clock/clock.dart';
@@ -14,7 +15,6 @@ import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/same_channel.dart';
 import 'package:open_tv/backend/sql.dart';
-import 'package:open_tv/backend/stream_probe.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/channel_http_headers.dart';
 import 'package:open_tv/models/id_data.dart';
@@ -41,9 +41,6 @@ class Player extends StatefulWidget {
   // lazily loads all livestreams of the channel's source.
   final List<Channel>? playlist;
   final int playlistIndex;
-  // Tells whether a stream gives video; replaced in tests.
-  final Future<bool> Function(String url, {Map<String, String> headers})
-  checkStream;
   const Player({
     super.key,
     required this.channel,
@@ -51,7 +48,6 @@ class Player extends StatefulWidget {
     this.archiveStart,
     this.playlist,
     this.playlistIndex = 0,
-    this.checkStream = streamAlive,
   });
   @override
   State<StatefulWidget> createState() => _PlayerState();
@@ -134,11 +130,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   bool _progressSinceSetup = false;
   bool _guideLoadScheduled = false;
   bool _archiveProgramsLoading = false;
-  // Whether the provider really serves this channel's archive (null = not asked
-  // yet). Filled from the cache on open and by one background probe per channel.
+  // Whether a recording of this channel opened last time (null = never tried).
   bool? _archiveOk;
-  // Mirrors [_archiveOk] for the open programme sheet, so the "архив доступен"
-  // line appears the moment the probe answers, without closing the sheet.
+  // Mirrors [_archiveOk] for the open programme sheet.
   final ValueNotifier<bool?> _archiveNote = ValueNotifier<bool?>(null);
 
   void _setArchiveOk(bool? v) {
@@ -216,10 +210,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   static const _zapSettle = Duration(milliseconds: 350);
   // A held-down channel key repeats 20 times a second; nobody can read that.
   static const _zapRepeat = Duration(milliseconds: 150);
-  // Other streams of a channel that hangs, offered on screen. Nothing of this
-  // runs while the picture does: no search, no checks.
+  // Other streams of a channel that hangs, offered on screen. They are only
+  // looked up by name, never contacted: the provider allows two streams at a
+  // time, and a check would count as one.
   static const _offerAfter = Duration(seconds: 3);
-  static const _offerRecheck = Duration(seconds: 10);
+  // Not dead, only too slow: automatically to a lighter stream.
+  static const _tooSlowAfter = Duration(seconds: 5);
+  static const _autoSwitchPause = Duration(seconds: 2);
   // OK pressed for something else just as the tiles appear picks nothing.
   static const _offerSettle = Duration(milliseconds: 400);
   // A stream that hung is not switched to automatically for this long.
@@ -230,9 +227,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   bool _offerTouched = false;
   int _offerId = 0;
   int _offerIndex = 0;
-  DateTime _offerMoved = clock.now();
+  DateTime _offerShown = clock.now();
+  DateTime? _lastAutoSwitch;
   List<SameStream> _offer = const [];
-  final Map<String, bool> _alive = {};
   final Map<String, DateTime> _hung = {};
   List<Channel>? _allStreams;
   int _autoBufferSec = 20;
@@ -363,15 +360,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         cachedOnly: cachedOnly,
         gentle: true,
       );
-      final progs = epgProgramsFor(guide, _ch.name);
-      final now = epgNow();
-      EpgProgram? current;
-      for (final p in progs) {
-        if (!p.start.isAfter(now) && p.stop.isAfter(now)) {
-          current = p;
-          break;
-        }
-      }
+      final current = epgProgramAt(epgProgramsFor(guide, _ch.name), epgNow());
       if (mounted) setState(() => _liveProgram = current);
     } catch (_) {}
   }
@@ -427,8 +416,6 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _programs = null;
       _liveProgram = null;
       _isFav = _ch.favorite;
-      // Archive availability is per channel: take what the cache knows about
-      // the new one, and let the probe fill it in after the first frame.
       _setArchiveOk(ArchiveStatus.cached(_ch));
       _aspectIdx = 0;
     });
@@ -468,7 +455,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   void _closeOffer() {
     if (!_offering) return;
     _offering = false;
-    _offerId++; // checks still under way are for nothing
+    _offerId++; // a search still under way is for nothing
     if (_offer.isNotEmpty && mounted) setState(() => _offer = const []);
   }
 
@@ -484,13 +471,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     }
     if (_controlsVisible) _hideControls(); // the remote now works the tiles
     setState(() {
-      _alive.clear();
       _offer = [...fresh, ...hung];
       _offerIndex = 0;
       _offerTouched = false;
-      _offerMoved = clock.now();
+      _offerShown = clock.now();
     });
-    await _checkOffer(id);
+    _autoSwitch();
   }
 
   Future<List<Channel>> _loadAllStreams() async {
@@ -509,54 +495,27 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     return at != null && clock.now().difference(at) < _hungFor;
   }
 
-  // Finds out which of the offered streams give video, two at a time so as not
-  // to load the box or the line, and again every ten seconds while the channel
-  // still hangs.
-  Future<void> _checkOffer(int id) async {
-    bool current() => mounted && id == _offerId;
-    while (current()) {
-      final queue = [..._offer];
-      Future<void> worker() async {
-        while (queue.isNotEmpty && current()) {
-          final c = queue.removeAt(0).channel;
-          final host = Uri.tryParse(c.url!)?.host ?? '';
-          // A proxy on this very box would have to start the channel for it.
-          if (host == 'localhost' || host.startsWith('127.')) continue;
-          final headers = await _channelHeaders(c);
-          final ok = await widget.checkStream(c.url!, headers: headers);
-          if (!current()) return;
-          setState(() {
-            _alive[c.url!] = ok;
-            // Until the viewer has chosen, a live stream is one press away.
-            if (ok && !_offerTouched && !_offerAlive(_offerIndex)) {
-              _offerIndex = _offer.indexWhere((s) => s.channel.url == c.url);
-              _offerMoved = clock.now();
-            }
-          });
-          _autoSwitch();
-        }
-      }
-
-      await Future.wait([worker(), worker()]);
-      await Future<void>.delayed(_offerRecheck);
-    }
-  }
-
-  bool _offerAlive(int i) =>
-      i < _offer.length && _alive[_offer[i].channel.url] == true;
-
-  // If the viewer wants it so: straight to the first stream that works, but
-  // only of this very channel, and only when nothing comes in at all — a slow
-  // line would gain nothing from starting anew.
+  // If the viewer wants it so: straight to the lightest stream of this very
+  // channel. One that is merely slow is only left for a lighter one; and when
+  // the server itself cannot be reached, no stream of it would do any better.
   void _autoSwitch() {
     if (!widget.settings.autoSwitchStream || _offerTouched) return;
-    if (!_lost && clock.now().difference(_lastData) < _offerAfter) return;
-    for (var i = 0; i < _offer.length; i++) {
-      final s = _offer[i];
-      if (s.exact && _offerAlive(i) && !_hungLately(s.channel)) {
-        _openStream(s.channel);
-        return;
+    final now = clock.now();
+    final last = _lastAutoSwitch;
+    if (last != null && now.difference(last) < _autoSwitchPause) return;
+    if (_lost ? _hostUp != true : now.difference(_stuckSince!) < _tooSlowAfter) {
+      return;
+    }
+    final mine = StreamName.of(_ch.name).quality;
+    for (final s in _offer) {
+      if (!s.exact ||
+          _hungLately(s.channel) ||
+          (!_lost && s.quality >= mine)) {
+        continue;
       }
+      _lastAutoSwitch = now;
+      _openStream(s.channel);
+      return;
     }
   }
 
@@ -570,7 +529,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   void _pickOffered() {
     if (_offer.isEmpty ||
-        clock.now().difference(_offerMoved) < _offerSettle) {
+        clock.now().difference(_offerShown) < _offerSettle) {
       return;
     }
     _openStream(_offer[_offerIndex].channel);
@@ -908,7 +867,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     }
     if (!mounted || exiting || _hostTimer == null) return;
     final back = up && _hostUp == false;
-    _hostUp = up;
+    if (_hostUp != up) setState(() => _hostUp = up);
     if (!back || !_lost) return;
     _reconnectAttempts = 0; // a fresh start: quick tries again
     // A load that began a moment ago already goes over the living network.
@@ -932,6 +891,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       await _startArchive(
         _archiveSecFor(start.subtract(_archivePreRoll)),
         userAction: false,
+        opening: true,
       );
       return;
     }
@@ -1080,26 +1040,6 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       Timer(const Duration(seconds: 5), () {
         if (mounted && !exiting) _loadLiveProgram(cachedOnly: false);
       });
-    }
-    // Ask the provider once whether this channel's archive plays — the video is
-    // running by now, so the kilobyte-sized request costs nothing and the answer
-    // is cached for the next time the channel is opened.
-    if (_isLive && _archiveOk == null) unawaited(_checkArchiveAvailability());
-  }
-
-  Future<void> _checkArchiveAvailability() async {
-    await ArchiveStatus.ensureLoaded();
-    if (!mounted) return;
-    // The cache may already know (other channels' sessions fill it).
-    final known = ArchiveStatus.cached(_ch);
-    if (known != null) {
-      if (known != _archiveOk) setState(() => _setArchiveOk(known));
-      return;
-    }
-    final ok = await ArchiveStatus.probe(_ch);
-    if (ok == null) return; // could not tell — leave the icon as it is
-    if (mounted && _isLive && ok != _archiveOk) {
-      setState(() => _setArchiveOk(ok));
     }
   }
 
@@ -1296,26 +1236,47 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   // Reads the archive playlist before the player does: its first segment says
   // exactly where the stream starts (and the channel's segment grid), and an
-  // empty one says the moment isn't recorded yet. Small (~1 KB) and
-  // best-effort: on a failed or slow request the player simply goes ahead.
-  Future<ArchiveProbe?> _probeArchive(String url, int utc) async {
+  // empty one says the moment isn't recorded (yet). Small (~1 KB). No status:
+  // no answer at all, the player simply goes ahead.
+  Future<({int? status, ArchiveProbe? probe})> _probeArchive(
+    String url,
+    int utc,
+  ) async {
     try {
       final resp = await http
           .get(Uri.parse(url), headers: await _channelHeaders())
           .timeout(const Duration(seconds: 6));
-      if (resp.statusCode != 200) return null;
-      return parseArchivePlaylist(resp.body, requestedUtc: utc);
+      return (
+        status: resp.statusCode,
+        probe: resp.statusCode == 200
+            ? parseArchivePlaylist(resp.body, requestedUtc: utc)
+            : null,
+      );
     } catch (_) {
-      return null;
+      return (status: null, probe: null);
     }
   }
+
+  // The server is asked again this long after it refused to open a recording: a
+  // 502 also comes from an overloaded server, a 403 from the stream just left
+  // still counting as open.
+  static const _archiveAskAgain = [Duration(seconds: 1), Duration(seconds: 2)];
+  // A recording that was playing is given more patience before the viewer is
+  // taken out of it.
+  static const _archiveMaxRefusals = 10;
+  // Nothing recorded this close to now is a matter of time, not a gap.
+  static const _archiveFreshSec = 15 * 60;
+  int _archiveRefusals = 0;
 
   // Plays the archive so the picture shows [target] (archive time, seconds),
   // snapped to the channel's segment grid — down, or up for a jump forward.
   // Too close to now for the server to have anything: plays live instead.
+  // [opening]: a recording was picked and nothing of it has played yet, so when
+  // the server refuses there is no place to hold on to.
   Future<void> _startArchive(
     int target, {
     bool userAction = true,
+    bool opening = false,
     bool roundUp = false,
   }) async {
     final now = epgNow().millisecondsSinceEpoch ~/ 1000;
@@ -1340,16 +1301,56 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _dataSource = null;
       _archiveResumeAt = null;
     }
+    if (userAction || opening) _archiveRefusals = 0;
     final session = _session;
     final request = ++_archiveRequest;
+    bool outdated() =>
+        !mounted ||
+        exiting ||
+        session != _session ||
+        request != _archiveRequest; // a newer one took over
     final url = utc > now - _archiveMinLagSec ? null : _timeshiftUrl(utc);
-    final probe = url == null ? null : await _probeArchive(url, utc);
-    if (!mounted || exiting || session != _session) return;
-    if (request != _archiveRequest) return; // a newer one took over
-    if (url == null || (probe != null && probe.empty)) {
+    if (url == null) {
       if (userAction) _toast(S.of(context).live);
       await _playLive();
       return;
+    }
+    var answer = await _probeArchive(url, utc);
+    if (!mounted || outdated()) return;
+    bool refused() =>
+        answer.status != null && (answer.probe == null || answer.probe!.empty);
+    final fresh = now - utc < _archiveFreshSec;
+    if (opening && !fresh) {
+      for (final pause in _archiveAskAgain) {
+        if (!refused()) break;
+        await Future<void>.delayed(pause);
+        if (!mounted || outdated()) return;
+        answer = await _probeArchive(url, utc);
+        if (!mounted || outdated()) return;
+      }
+    }
+    final probe = answer.probe;
+    if (fresh && probe != null && probe.empty) {
+      if (userAction) _toast(S.of(context).live);
+      await _playLive();
+      return;
+    }
+    if (refused()) {
+      // The answer to a refusal used to be the reconnect spinner, for ever.
+      if (opening || ++_archiveRefusals >= _archiveMaxRefusals) {
+        // A full house says nothing about the archive.
+        if (opening && !const [401, 403, 429].contains(answer.status)) {
+          _setArchiveOk(false);
+          unawaited(ArchiveStatus.remember(_ch, false));
+        }
+        _toast(S.of(context).archiveFailed);
+        await _playLive();
+        return;
+      }
+    } else if (probe != null) {
+      _archiveRefusals = 0;
+      if (_archiveOk != true) _setArchiveOk(true);
+      unawaited(ArchiveStatus.remember(_ch, true));
     }
     final first = probe?.firstSegmentMs;
     if (first != null) {
@@ -1386,12 +1387,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     final at = _archiveRealNow().add(
       _archivePreRoll + const Duration(seconds: 5),
     );
-    for (final p in programs) {
-      if (!p.start.isAfter(at) && p.stop.isAfter(at)) {
-        _currentProgram = p;
-        return;
-      }
-    }
+    final p = epgProgramAt(programs, at);
+    if (p != null) _currentProgram = p;
   }
 
   Future<void> _loadArchivePrograms() async {
@@ -1404,9 +1401,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       if (url.isEmpty) return;
       // Memory only: whatever the archive was picked from is already loaded,
       // and a download in the middle of playback is what this must not start.
+      final ch = _ch;
       final guide = await fetchAllPrograms(url, cachedOnly: true);
-      final progs = epgProgramsFor(guide, _ch.name);
-      if (!mounted || progs.isEmpty || !_archiveMode) return;
+      final progs = epgProgramsFor(guide, ch.name);
+      if (!mounted || progs.isEmpty || !_archiveMode || ch != _ch) return;
       _programs ??= progs;
       _syncArchiveProgram();
       setState(() {});
@@ -1435,7 +1433,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // p.start is an absolute instant (parsed with the EPG's own +0300), so
     // neither the device timezone nor the display setting enters here.
     _currentProgram = p;
-    await _startArchive(_archiveSecFor(p.start.subtract(_archivePreRoll)));
+    await _startArchive(
+      _archiveSecFor(p.start.subtract(_archivePreRoll)),
+      opening: true,
+    );
   }
 
   // Loads & filters the archive programme list. Reads the shared guide cache —
@@ -1444,17 +1445,23 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // first load still runs in a background isolate; the sheet shows a spinner
   // meanwhile and the video keeps playing.
   Future<List<EpgProgram>> _loadPrograms() async {
-    final extended = widget.settings.extendedArchive;
-    final url = extended ? archiveEpgUrl : widget.settings.epgUrl.trim();
+    final url = widget.settings.extendedArchive
+        ? archiveEpgUrl
+        : widget.settings.epgUrl.trim();
     if (url.isEmpty) return [];
-    final all = _programs ?? await fetchPrograms(url, _ch.name);
-    _programs = all;
+    final ch = _ch;
+    var all = await fetchPrograms(url, ch.name);
+    if (ch == _ch) {
+      // Kept only for the channel it was loaded for: the first download takes
+      // minutes, and the viewer may have moved on meanwhile.
+      if (all.isEmpty) all = _programs ?? all;
+      if (all.isNotEmpty) _programs = all;
+    }
     final now = epgNow();
     // Never list further back than the provider keeps — those entries would
     // just play nothing.
-    var days = extended ? 7 : 2;
-    final kept = _ch.catchupDays;
-    if (kept != null && kept > 0 && kept < days) days = kept;
+    final kept = ch.catchupDays ?? 0;
+    final days = kept > 0 ? min(kept, 7) : 7;
     final from = now.subtract(Duration(days: days));
     return all
         .where((p) => p.start.isAfter(from) && p.start.isBefore(now))
@@ -1481,8 +1488,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         },
         onPick: (p) {
           Navigator.of(ctx).pop();
-          // No provider archive on this channel: nothing to rewind to.
-          if (_archiveOk == false || !_ch.hasCatchup) {
+          // No provider archive on this channel: nothing to rewind to. A failed
+          // attempt earlier doesn't count: it may have been a bad moment.
+          if (!_ch.hasCatchup) {
             _toast(S.of(context).noArchiveForChannel);
             return;
           }
@@ -1538,8 +1546,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // catch-up: on a phone or tablet the overlay hides itself after 5 s and the
     // bottom menu is gone while watching, so this is the only way into the
     // guide. Channels without an archive still list what is (and was) on and
-    // picking a past show just keeps the live stream running. Once the provider
-    // has been asked and said "nothing", the icon is greyed out.
+    // picking a past show just keeps the live stream running. Greyed out where
+    // recordings didn't open last time.
     if (_isLive)
       _ControlAction(
         Icons.history,
@@ -1848,7 +1856,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         const CircularProgressIndicator(color: Colors.white),
-                        if (_lost) ...[
+                        if (_lost && _offer.isEmpty) ...[
                           const SizedBox(height: 16),
                           Text(
                             S.of(context).reconnecting,
@@ -1876,14 +1884,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   Widget _buildOffer(BuildContext context) {
     final s = S.of(context);
-    final noneAlive = _offer.every((o) => _alive[o.channel.url] == false);
     return Padding(
       padding: const EdgeInsets.fromLTRB(32, 20, 32, 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            noneAlive ? s.otherStreamsDead : s.otherStreams,
+            _hostUp == false ? s.serverUnreachable : s.otherStreams,
             textAlign: TextAlign.center,
             style: const TextStyle(
               color: Colors.white,
@@ -1900,7 +1907,6 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
               for (final (i, o) in _offer.indexed)
                 _StreamTile(
                   name: o.channel.name,
-                  alive: _alive[o.channel.url],
                   selected: i == _offerIndex,
                   onTap: () {
                     _resetInactivityTimer();
@@ -2322,16 +2328,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   }
 }
 
-/// One of the channel's other streams. A green dot: it gives video. Dimmed: it
-/// doesn't. A grey ring: not known (yet).
+/// One of the channel's other streams.
 class _StreamTile extends StatelessWidget {
   final String name;
-  final bool? alive;
   final bool selected;
   final VoidCallback onTap;
   const _StreamTile({
     required this.name,
-    required this.alive,
     required this.selected,
     required this.onTap,
   });
@@ -2341,38 +2344,24 @@ class _StreamTile extends StatelessWidget {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
         decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.75),
+          color: selected
+              ? Colors.white
+              : Colors.black.withValues(alpha: 0.75),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: selected ? Colors.white : Colors.white24,
-            width: 2.5,
+            color: selected ? Colors.white : Colors.white38,
+            width: 2,
           ),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              key: alive == true ? ValueKey('alive $name') : null,
-              width: 11,
-              height: 11,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: alive == true ? Colors.greenAccent.shade400 : null,
-                border: alive == true ? null : Border.all(color: Colors.white38),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Text(
-              name,
-              style: TextStyle(
-                color: alive == false ? Colors.white54 : Colors.white,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
+        child: Text(
+          name,
+          style: TextStyle(
+            color: selected ? Colors.black : Colors.white,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
     );
@@ -2384,8 +2373,7 @@ class _StreamTile extends StatelessWidget {
 class _ArchiveSheet extends StatefulWidget {
   final Future<List<EpgProgram>> Function() load;
   final String Function(DateTime) stamp;
-  // null = the provider has not been asked yet: the sheet says nothing. A
-  // ValueListenable, so the line appears as soon as the probe answers.
+  // null = no recording was opened yet: the sheet says nothing.
   final ValueListenable<bool?> archive;
   final int? archiveDays;
   final VoidCallback onLive;
@@ -2465,7 +2453,7 @@ class _ArchiveSheetState extends State<_ArchiveSheet> {
         ? (days != null && days > 0
               ? S.of(context).archiveAvailableDays(days)
               : S.of(context).archiveAvailable)
-        : S.of(context).noArchiveForChannel;
+        : S.of(context).archiveRefused;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
       child: Row(

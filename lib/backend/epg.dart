@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -224,9 +226,8 @@ Future<Map<String, String>> fetchEpgLogos(String epgUrl) async {
       throw Exception('Failed to download EPG: ${response.statusCode}');
     }
     final buffer = StringBuffer();
-    await for (final line in response.stream
-        .timeout(_idleTimeout)
-        .transform(utf8.decoder)
+    await for (final line in unzipped(response.stream.timeout(_idleTimeout))
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())) {
       buffer.writeln(line);
       // All <channel> entries come before any <programme>; stop reading there.
@@ -242,24 +243,39 @@ Future<Map<String, String>> fetchEpgLogos(String epgUrl) async {
   }
 }
 
-// Cache for the full guide (all channels' programmes in a time window).
-// Kept in memory (45 min) and mirrored to disk (6 h) so re-opening the guide —
-// or a cold start — neither re-downloads nor re-parses. All heavy work
-// (download, gzip, parse, JSON encode/decode) happens in a background isolate.
-// Small per-URL memory cache. The catalog uses epgUrl while the player may use
-// the archive EPG (when "extended archive" is on) — keeping both means they
-// don't evict each other and force a re-parse from disk on every refresh.
-final Map<String, Map<String, List<EpgProgram>>> _guideByUrl = {};
-final Map<String, DateTime> _guideAtByUrl = {};
+// The parsed guide per source, held in memory and mirrored to disk, so that
+// neither re-opening the guide nor a cold start downloads and parses it again.
+// All heavy work (download, gzip, parsing, the disk copy) happens in a
+// background isolate, which hands the finished guide over without copying it.
+// Two sources at most: the ordinary EPG and the archive one.
+class _Guide {
+  final Map<String, List<EpgProgram>> programs;
+
+  /// When it was downloaded, not when it was read from disk.
+  final DateTime at;
+  const _Guide(this.programs, this.at);
+  Duration get age => DateTime.now().difference(at);
+}
+
+final Map<String, _Guide> _guides = {};
 const _guideMaxUrls = 2;
-// In-flight parse, so the catalog and the guide asking at the same time share
-// a single download/parse instead of triggering two.
-Future<Map<String, List<EpgProgram>>>? _guideInflight;
-String? _guideInflightKey;
-const _guideMemTtl = Duration(minutes: 45);
-const _guideDiskTtl = Duration(hours: 6);
-// How old a disk copy may be when the download fails and it is all there is.
-const _guideStaleTtl = Duration(hours: 36);
+// Under way, so that screens asking at the same time share one download.
+final Map<String, Future<Map<String, List<EpgProgram>>>> _inflight = {};
+final Map<String, _Download> _downloads = {};
+// Sources somebody is waiting for, also before their download has begun.
+final Set<String> _awaited = {};
+final Map<String, DateTime> _failedAt = {};
+
+/// Goes up whenever a guide was downloaded, so that an open screen showing an
+/// older copy can take the new one.
+final ValueNotifier<int> epgRevision = ValueNotifier(0);
+
+// Older than this, a guide is still shown while a new one is fetched.
+const _guideTtl = Duration(hours: 6);
+// Older than this there is nothing in it about today.
+const _guideStaleTtl = Duration(days: 4);
+// After a failed download nobody waits for, leave the server alone.
+const _retryAfter = Duration(minutes: 5);
 // A stalled socket on a bad line would otherwise hang the download (and every
 // screen waiting on it) until the OS gives up, which can take hours.
 const _connectTimeout = Duration(seconds: 20);
@@ -269,134 +285,149 @@ const _idleTimeout = Duration(seconds: 30);
 // and a stream on an ordinary connection doesn't notice.
 const _gentleBytesPerSec = 200 * 1024;
 
-/// Passes [source] through no faster than [bytesPerSec]. While it waits, the
-/// source is paused, so the sender is slowed down as well.
-Stream<List<int>> throttled(Stream<List<int>> source, int bytesPerSec) async* {
+/// Passes [source] through no faster than [bytesPerSec] — until [hurry] says
+/// that somebody is waiting for it. While it waits, the source is paused, so
+/// the sender is slowed down as well.
+Stream<List<int>> throttled(
+  Stream<List<int>> source,
+  int bytesPerSec, {
+  bool Function()? hurry,
+}) async* {
   await for (final chunk in source) {
     yield chunk;
+    if (hurry != null && hurry()) continue;
     await Future<void>.delayed(
       Duration(microseconds: chunk.length * 1000000 ~/ bytesPerSec),
     );
   }
 }
 
-/// How far back a guide keeps programmes. The archive EPG carries 8 days of
-/// past schedule and is the source for the 7-day archive list, so it is parsed
-/// with a wide past window; epg.one only ever carries ~1 day.
-///
-/// Deriving the window from the URL (instead of passing it per call) keeps the
-/// whole app on ONE parsed guide per source: the grid, the "now playing"
-/// marquee and every channel's archive list all read the same cache entry, so
-/// the EPG is downloaded and parsed once instead of once per screen.
-Duration _pastWindowFor(String url) =>
-    url == archiveEpgUrl ? const Duration(days: 8) : const Duration(hours: 30);
+/// Unpacks [source] when it is gzip, going by its first bytes: the address may
+/// lack the ".gz" or carry a query after it, and a server may have unpacked the
+/// file on the way.
+Stream<List<int>> unzipped(Stream<List<int>> source) async* {
+  final chunks = StreamIterator(source);
+  final head = <int>[];
+  while (head.length < 2 && await chunks.moveNext()) {
+    head.addAll(chunks.current);
+  }
+  Stream<List<int>> all() async* {
+    yield head;
+    while (await chunks.moveNext()) {
+      yield chunks.current;
+    }
+  }
 
-// Channels the user actually has. The EPG carries ~4000 channels and 1.4M
-// programmes; a playlist has a few hundred. Dropping everything else inside the
-// parse isolate is what makes a week-deep guide affordable on a TV box — both
-// in parse time and in the memory the result occupies.
-Set<String>? _scopeNames;
-String _scopeKey = 'all';
+  final packed = head.length > 1 && head[0] == 0x1f && head[1] == 0x8b;
+  try {
+    yield* packed ? all().transform(gzip.decoder) : all();
+  } finally {
+    await chunks.cancel();
+  }
+}
+
+// The user's channels, and how many hours of past programmes each one needs.
+//
+// The feed carries ~3000 channels and 570 000 programmes. Whatever the playlist
+// doesn't have is dropped, and only channels with an archive keep a past beyond
+// what the grid shows: two thirds of a real playlist have none, and a week of
+// programmes nobody can play filled the memory of a TV box.
+Map<String, int>? _scope;
+String _scopeKey = '';
+const _gridPastHours = 8; // the grid starts 6 h back
 
 /// Drops the parsed guide from RAM. The on-disk copy stays, so reopening the
 /// guide is still fast — this only hands memory back to the system when
 /// Android says it is short, typically mid-way through a long viewing session.
-void clearEpgMemoryCache() {
-  _guideByUrl.clear();
-  _guideAtByUrl.clear();
-}
+void clearEpgMemoryCache() => _guides.clear();
 
-/// Forgets the channel scope (and every guide parsed with it). Call after a
-/// playlist is imported or refreshed, so new channels get EPG right away.
-void invalidateEpgScope() {
-  _scopeNames = null;
-  _scopeKey = 'all';
-  _guideByUrl.clear();
-  _guideAtByUrl.clear();
-}
+/// Call after a playlist is imported or refreshed. A guide made for the same
+/// channels stays in use; for a changed list it is downloaded again.
+void invalidateEpgScope() => _scope = null;
 
-Future<Set<String>> _epgScope() async {
-  final cached = _scopeNames;
+Future<Map<String, int>> _epgScope() async {
+  final cached = _scope;
   if (cached != null) return cached;
-  var names = <String>{};
   try {
-    for (final n in await Sql.getLivestreamNames()) {
-      // Every key the lookup may try, including the HD->base fallback, so an
-      // HD channel still matches an EPG that only lists the SD schedule.
-      names.addAll(_channelKeys(n));
-    }
+    return _setScope(await Sql.getArchiveDaysByName());
   } catch (_) {
-    names = <String>{}; // empty = no filtering (safe fallback)
-  }
-  _scopeNames = names;
-  _scopeKey = names.isEmpty
-      ? 'all'
-      : '${names.length}.${names.fold<int>(0, (a, b) => a ^ b.hashCode)}';
-  return names;
-}
-
-// Stores a freshly built guide, evicting the least-recently-stored entry so the
-// memory cache never holds more than [_guideMaxUrls] sources.
-void _storeGuide(String key, Map<String, List<EpgProgram>> guide) {
-  _guideByUrl[key] = guide;
-  _guideAtByUrl[key] = DateTime.now();
-  if (_guideByUrl.length > _guideMaxUrls) {
-    final oldest = _guideAtByUrl.entries
-        .reduce((a, b) => a.value.isBefore(b.value) ? a : b)
-        .key;
-    _guideByUrl.remove(oldest);
-    _guideAtByUrl.remove(oldest);
+    return const {}; // not kept: the next call asks the database again
   }
 }
 
-Future<File> _guideCacheFile(String key) async {
-  // Application support, not the temp dir: Android clears caches whenever it
-  // feels short on space, and re-downloading 40 MB of EPG because of that is
-  // exactly the wait this cache exists to prevent.
+/// [archiveDays]: channel name -> days of archive (null = unknown).
+@visibleForTesting
+void setEpgScopeForTest(Map<String, int?> archiveDays) =>
+    _setScope(archiveDays);
+
+@visibleForTesting
+void forgetEpgForTest() {
+  _guides.clear();
+  _failedAt.clear();
+  _scope = null;
+}
+
+Map<String, int> _setScope(Map<String, int?> archiveDays) {
+  final scope = <String, int>{};
+  archiveDays.forEach((name, days) {
+    final past = _gridPastHours + (days ?? 7) * 24;
+    // Every key the lookup may try, including the HD->base fallback, so an
+    // HD channel still matches an EPG that only lists the SD schedule.
+    for (final k in _channelKeys(name)) {
+      scope[k] = max(scope[k] ?? 0, past);
+    }
+  });
+  var sum = 0;
+  scope.forEach((k, past) => sum ^= (k.hashCode * 31 + past) & 0x3fffffff);
+  _scopeKey = '${scope.length}.$sum';
+  return _scope = scope;
+}
+
+String _keyFor(String url) => '$url|$_scopeKey';
+
+// Keeps [guide] in memory, dropping the oldest beyond [_guideMaxUrls].
+void _storeGuide(String key, _Guide guide) {
+  _guides[key] = guide;
+  if (_guides.length > _guideMaxUrls) {
+    _guides.remove(
+      _guides.entries
+          .where((e) => e.key != key)
+          .reduce((a, b) => a.value.at.isBefore(b.value.at) ? a : b)
+          .key,
+    );
+  }
+}
+
+// One file per source, whatever the channel list: a changed list makes a new
+// guide in its place, not another 30 MB next to it.
+//
+// Application support, not the temp dir: Android clears caches whenever it
+// feels short on space, and re-downloading 40 MB of EPG because of that is
+// exactly the wait this cache exists to prevent.
+Future<String> _guidePath(String url) async {
   Directory dir;
   try {
     dir = await getApplicationSupportDirectory();
   } catch (_) {
     dir = await getTemporaryDirectory();
   }
-  // v2: keys carry matching tiers — a guide cached by an older build has none.
-  return File('${dir.path}/epg_guide_v2_${key.hashCode}.json');
-}
-
-// Every place an earlier build may have left this cache entry. The temp dir was
-// the location until the copy moved to application support, and an upgrade must
-// not throw away a 40 MB download it already made.
-Future<List<File>> _guideCacheCandidates(String key) async {
-  final out = <File>[];
-  try {
-    out.add(await _guideCacheFile(key));
-  } catch (_) {}
-  try {
-    final t = await getTemporaryDirectory();
-    final legacy = File('${t.path}/epg_guide_v2_${key.hashCode}.json');
-    if (out.isEmpty || out.first.path != legacy.path) out.add(legacy);
-  } catch (_) {}
-  return out;
-}
-
-// A cached guide plus how long ago it was written, so the caller can serve an
-// old copy at once and refresh it in the background.
-class _DiskGuide {
-  final Map<String, List<EpgProgram>> guide;
-  final Duration age;
-  const _DiskGuide(this.guide, this.age);
+  return '${dir.path}/epg_guide_v3_${url.hashCode}.jsonl';
 }
 
 /// Returns programmes for every channel (normalized name -> programmes in a
 /// window around now), for the TV guide grid, the catalog "now playing" and the
-/// player's archive list. Memory cache -> disk cache -> background parse.
+/// player's archive list. Memory -> disk -> background download.
+///
+/// What is held is returned at once, whatever its age: a guide from this
+/// morning is right about tonight. An old one is replaced behind the scenes,
+/// see [epgRevision].
 ///
 /// Pass [cachedOnly] when the caller cannot afford the heavy path — during
 /// playback a download+parse competes with the video for RAM on a 2 GB box.
-/// It then serves whatever is already in memory (even if past its TTL) and
-/// never starts a download.
+/// It then serves whatever is already in memory and never starts a download.
 ///
-/// [gentle] caps the download speed, for callers with a stream playing.
+/// [gentle] caps the download speed, for callers with a stream playing. A later
+/// call without it speeds the same download up: somebody is waiting now.
 Future<Map<String, List<EpgProgram>>> fetchAllPrograms(
   String epgUrl, {
   bool cachedOnly = false,
@@ -411,136 +442,166 @@ Future<Map<String, List<EpgProgram>>> fetchAllPrograms(
   if (scope.isEmpty) return {};
   // The scope is part of the key: after the playlist changes, a guide parsed
   // for the old channel set must not be served.
-  final key = '$url|$_scopeKey';
-  // 1) Fresh in-memory result for this exact source.
-  final cached = _guideByUrl[key];
-  final cachedAt = _guideAtByUrl[key];
-  if (cached != null &&
-      cachedAt != null &&
-      DateTime.now().difference(cachedAt) < _guideMemTtl) {
-    return cached;
-  }
-  // Stale, or nothing at all — but the caller asked not to pay for a reload.
-  // A guide an hour past its TTL is still the right answer for "what is on
-  // now": programme boundaries move slowly.
-  if (cachedOnly) return cached ?? {};
-  // Coalesce concurrent requests for the same source.
-  if (_guideInflight != null && _guideInflightKey == key) {
-    return _guideInflight!;
-  }
-  final future = _loadGuide(url, key, scope, gentle);
-  _guideInflight = future;
-  _guideInflightKey = key;
-  try {
-    return await future;
-  } finally {
-    if (identical(_guideInflight, future)) {
-      _guideInflight = null;
-      _guideInflightKey = null;
+  final key = _keyFor(url);
+  final held = _guides[key];
+  if (held != null) {
+    if (!cachedOnly && held.age > _guideTtl) {
+      unawaited(_refreshGuide(url, key, scope));
     }
+    return held.programs;
+  }
+  if (cachedOnly) return {};
+  if (!gentle) {
+    _awaited.add(url);
+    _downloads[url]?.hurry();
+  }
+  final running = _inflight[key];
+  if (running != null) return running;
+  final loading = _loadGuide(url, key, scope, gentle);
+  _inflight[key] = loading;
+  try {
+    return await loading;
+  } finally {
+    if (identical(_inflight[key], loading)) _inflight.remove(key);
+    _awaited.remove(url);
   }
 }
 
 Future<Map<String, List<EpgProgram>>> _loadGuide(
   String url,
   String key,
-  Set<String> scope,
+  Map<String, int> scope,
   bool gentle,
 ) async {
-  // 2) On-disk copy from a previous run. Served at once, whatever its age —
-  //    an older copy still describes the week — and refreshed behind the
-  //    scenes when it has gone stale, so nobody waits for a 40 MB download
-  //    plus a full parse just to look at the grid.
-  final disk = await _readGuideDiskWithAge(key);
-  if (disk != null) {
+  // The copy a previous run left on disk, so nobody waits for a 40 MB download
+  // just to look at the grid.
+  final path = await _guidePath(url);
+  final disk = await compute(_readGuideFile, path);
+  if (disk != null && disk.guide.age < _guideStaleTtl) {
     _storeGuide(key, disk.guide);
     // Serving from disk skips the download that normally measures the clock —
     // and a box that just booted with a wrong clock is exactly the case where
     // the cache is freshest. Probe separately, without blocking the guide.
     unawaited(_probeClockSkew(url));
-    if (disk.age > _guideDiskTtl) unawaited(_refreshGuide(url, key, scope));
-    return disk.guide;
+    final sameChannels = disk.scope == _scopeKey;
+    if (sameChannels) _awaited.remove(url);
+    if (!sameChannels || disk.guide.age > _guideTtl) {
+      // The channels are new ones: whoever opened the guide waits for them.
+      unawaited(
+        _refreshGuide(url, key, scope, gentle: sameChannels || gentle),
+      );
+    }
+    return disk.guide.programs;
   }
-  // 3) Nothing cached: download + parse + persist — all inside the isolate.
-  final data = await _downloadGuide(url, key, scope, gentle: gentle);
-  if (data == null) {
-    // No usable connection. A guide from yesterday is still right about what
-    // is on today (the feed covers 36 h ahead) — far better than a blank grid
-    // on a flaky line. It goes into memory like a fresh one, so the download
-    // is retried once the memory TTL runs out instead of on every screen.
-    final stale = await _readGuideDisk(key, maxAge: _guideStaleTtl);
-    if (stale == null) throw Exception('EPG unavailable');
-    _storeGuide(key, stale);
-    return stale;
-  }
-  return _applyFresh(key, data);
+  if (gentle && _failedRecently(url)) throw Exception('EPG unavailable');
+  final fresh = await _downloadGuide(url, key, scope, gentle: gentle);
+  if (fresh == null) throw Exception('EPG unavailable');
+  return fresh;
 }
 
-// Download + parse in an isolate; null when the network (or the feed) failed.
-Future<Map<String, dynamic>?> _downloadGuide(
+bool _failedRecently(String url) {
+  final at = _failedAt[url];
+  return at != null && DateTime.now().difference(at) < _retryAfter;
+}
+
+// A download under way in its isolate.
+class _Download {
+  bool _fast;
+  SendPort? _control;
+  _Download({required bool gentle}) : _fast = !gentle;
+
+  void hurry() {
+    _fast = true;
+    _control?.send(null);
+  }
+
+  void connect(SendPort control) {
+    _control = control;
+    if (_fast) hurry();
+  }
+}
+
+// Downloads and parses the guide in an isolate and takes it into use. Null when
+// the network (or the feed) failed.
+Future<Map<String, List<EpgProgram>>?> _downloadGuide(
   String url,
   String key,
-  Set<String> scope, {
+  Map<String, int> scope, {
   required bool gentle,
 }) async {
-  final cachePath = (await _guideCacheFile(key)).path;
+  final download = _downloads[url] = _Download(
+    gentle: gentle && !_awaited.contains(url),
+  );
+  final control = ReceivePort()
+    ..listen((port) => download.connect(port as SendPort));
   try {
-    return await compute(_parseAllPrograms, {
-      'url': url,
-      'cache': cachePath,
-      'pastHours': _pastWindowFor(url).inHours,
-      'names': scope.toList(),
-      if (gentle) 'bytesPerSec': _gentleBytesPerSec,
-    });
+    final data = await compute(_parseAllPrograms, (
+      url: url,
+      path: await _guidePath(url),
+      scope: scope,
+      scopeKey: _scopeKey,
+      control: control.sendPort,
+    ));
+    // Only a fresh response carries a server clock to compare against; a guide
+    // restored from disk leaves the last measured skew alone.
+    final skew = Duration(milliseconds: data.skewMs);
+    _clockSkew = skew.abs() > _skewThreshold ? skew : Duration.zero;
+    _skewProbed = true;
+    _failedAt.remove(url);
+    // The channel list may have changed meanwhile.
+    if (key == _keyFor(url)) {
+      _storeGuide(key, _Guide(data.programs, DateTime.now()));
+      epgRevision.value++;
+    }
+    return data.programs;
   } catch (_) {
+    _failedAt[url] = DateTime.now();
     return null;
+  } finally {
+    control.close();
+    if (identical(_downloads[url], download)) _downloads.remove(url);
   }
 }
 
-// Background refresh of a stale on-disk guide. Never throws: the caller already
-// has a usable copy on screen — so nobody is waiting, and it can take its time.
-Future<void> _refreshGuide(String url, String key, Set<String> scope) async {
-  final data = await _downloadGuide(url, key, scope, gentle: true);
-  if (data == null) return;
-  _applyFresh(key, data);
+// Replaces a guide that is on screen already — so nobody is waiting, and it can
+// take its time. Never throws.
+Future<void> _refreshGuide(
+  String url,
+  String key,
+  Map<String, int> scope, {
+  bool gentle = true,
+}) async {
+  if (_downloads.containsKey(url)) {
+    if (!gentle) _downloads[url]!.hurry();
+    return;
+  }
+  if (gentle && _failedRecently(url)) return;
+  try {
+    await _downloadGuide(url, key, scope, gentle: gentle);
+  } catch (_) {}
 }
 
-// Turns a parsed feed into the name -> programmes map, updates the measured
-// clock skew and stores the result in memory.
-Map<String, List<EpgProgram>> _applyFresh(String key, Map<String, dynamic> data) {
-  // Only a fresh response carries a server clock to compare against; a guide
-  // restored from disk leaves the last measured skew alone.
-  final skew = Duration(milliseconds: (data['skew'] as int?) ?? 0);
-  _clockSkew = skew.abs() > _skewThreshold ? skew : Duration.zero;
-  _skewProbed = true;
-  final result = _buildGuide(data);
-  _storeGuide(key, result);
-  return result;
-}
-
-// Builds the name -> programmes map from the isolate's id-keyed output.
-Map<String, List<EpgProgram>> _buildGuide(Map data) {
-  final namesById = data['names'] as Map;
-  final progsById = data['progs'] as Map;
-  final result = <String, List<EpgProgram>>{};
-  progsById.forEach((id, list) {
-    final programs = _withoutOverlaps(
-      (list as List)
-          .map((m) => _programFromMap(Map<String, dynamic>.from(m as Map)))
-          .toList()
-        ..sort((a, b) => a.start.compareTo(b.start)),
-    );
-    for (final name in (namesById[id] as List? ?? const [])) {
-      final existing = result[name as String];
-      // HD and SD variants of a channel can collapse to the same normalized
-      // key — keep the entry that actually has programmes (don't let an empty
-      // one wipe a full one).
-      if (existing == null || programs.length > existing.length) {
-        result[name] = programs;
-      }
+// Files [programs] (ordered, without overlaps) under each of the channel's
+// names.
+void _addToGuide(
+  Map<String, List<EpgProgram>> guide,
+  Iterable<String> names,
+  List<EpgProgram> programs,
+  int nowMs,
+) {
+  // Several channels of the feed can share a name. Better the one that says
+  // what is on now (a source may have stopped updating the other), then the
+  // one that has more to say.
+  bool current(List<EpgProgram> l) => l.isNotEmpty && l.last.stopMs > nowMs;
+  for (final name in names) {
+    final existing = guide[name];
+    if (existing == null ||
+        (current(programs) == current(existing)
+            ? programs.length > existing.length
+            : current(programs))) {
+      guide[name] = programs;
     }
-  });
-  return result;
+  }
 }
 
 /// Builds a guide the way a download does, from display-names and programmes
@@ -548,26 +609,23 @@ Map<String, List<EpgProgram>> _buildGuide(Map data) {
 @visibleForTesting
 Map<String, List<EpgProgram>> buildGuideForTest(
   Map<String, List<String>> displayNamesById,
-  Map<String, List<EpgProgram>> programsById,
-) => _buildGuide({
-  'names': {
-    for (final e in displayNamesById.entries)
-      e.key: {for (final n in e.value) ..._displayNameKeys(n)}
-          .where((k) => k.isNotEmpty)
-          .toList(),
-  },
-  'progs': {
-    for (final e in programsById.entries)
-      e.key: [
-        for (final p in e.value)
-          {
-            's': p.start.millisecondsSinceEpoch,
-            'e': p.stop.millisecondsSinceEpoch,
-            't': p.title,
-          },
-      ],
-  },
-});
+  Map<String, List<EpgProgram>> programsById, {
+  DateTime? now,
+}) {
+  final guide = <String, List<EpgProgram>>{};
+  programsById.forEach((id, programs) {
+    _addToGuide(
+      guide,
+      {for (final n in displayNamesById[id]!) ..._displayNameKeys(n)}
+        ..remove(''),
+      _withoutOverlaps(
+        [...programs]..sort((a, b) => a.startMs.compareTo(b.startMs)),
+      ),
+      (now ?? DateTime.now()).millisecondsSinceEpoch,
+    );
+  });
+  return guide;
+}
 
 /// Trims each programme so it ends no later than the next one starts, and
 /// drops exact duplicates. Feeds are not always consistent — iptvx.one has
@@ -581,16 +639,20 @@ List<EpgProgram> _withoutOverlaps(List<EpgProgram> sorted) {
   for (final p in sorted) {
     if (out.isNotEmpty) {
       final prev = out.last;
-      if (p.start == prev.start) {
+      if (p.startMs == prev.startMs) {
         // Same slot listed twice: a title beats none, then the longer wins.
         final better = prev.title.isEmpty != p.title.isEmpty
             ? p.title.isNotEmpty
-            : p.stop.isAfter(prev.stop);
+            : p.stopMs > prev.stopMs;
         if (better) out[out.length - 1] = p;
         continue;
       }
-      if (p.start.isBefore(prev.stop)) {
-        out[out.length - 1] = EpgProgram(prev.start, p.start, prev.title);
+      if (p.startMs < prev.stopMs) {
+        out[out.length - 1] = EpgProgram.at(
+          prev.startMs,
+          p.startMs,
+          prev.title,
+        );
       }
     }
     out.add(p);
@@ -628,61 +690,103 @@ String? epgNowTitleFor(Map<String, String> nowMap, String channelName) {
   return null;
 }
 
-// Reads & decodes the on-disk guide in a background isolate (if fresh enough).
-Future<Map<String, List<EpgProgram>>?> _readGuideDisk(
-  String key, {
-  Duration maxAge = _guideDiskTtl,
-}) async {
-  final d = await _readGuideDiskWithAge(key);
-  if (d == null || d.age > maxAge) return null;
-  return d.guide;
-}
-
-// Reads the on-disk guide and reports its age (decoding happens in an isolate).
-Future<_DiskGuide?> _readGuideDiskWithAge(String key) async {
+// The copy on disk: a line saying which channels it was made for, then one line
+// per channel — [names, [start, stop, title, start, stop, title, …]], times in
+// seconds. Written and read line by line: as one piece of JSON the week took
+// several hundred megabytes for a moment.
+Future<({_Guide guide, String scope})?> _readGuideFile(String path) async {
   try {
-    _DiskGuide? best;
-    for (final f in await _guideCacheCandidates(key)) {
-      if (!await f.exists()) continue;
-      final age = DateTime.now().difference(await f.lastModified());
-      if (age > _guideStaleTtl) continue;
-      if (best != null && age >= best.age) continue;
-      final raw = await compute(_decodeGuideFile, f.path);
-      if (raw == null) continue;
-      best = _DiskGuide(_buildGuide(raw), age);
+    final file = File(path);
+    if (!file.existsSync()) return null;
+    final at = file.lastModifiedSync();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final guide = <String, List<EpgProgram>>{};
+    String? scope;
+    await for (final line in file
+        .openRead()
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())) {
+      final data = jsonDecode(line);
+      if (scope == null) {
+        scope = data['scope'] as String;
+        continue;
+      }
+      final flat = data[1] as List;
+      _addToGuide(guide, (data[0] as List).cast<String>(), [
+        for (var i = 0; i < flat.length; i += 3)
+          EpgProgram.at(
+            (flat[i] as int) * 1000,
+            (flat[i + 1] as int) * 1000,
+            flat[i + 2] as String,
+          ),
+      ], now);
     }
-    return best;
+    if (scope == null || guide.isEmpty) return null;
+    return (guide: _Guide(guide, at), scope: scope);
   } catch (_) {
     return null;
   }
 }
 
-// Isolate: read the cached JSON file off the UI thread.
-Map<String, dynamic>? _decodeGuideFile(String path) {
+void _writeGuideFile(
+  String path,
+  String scopeKey,
+  Map<String, List<String>> names,
+  Map<String, List<EpgProgram>> programs,
+) {
   try {
-    final data = jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
-    return {'names': data['names'], 'progs': data['progs']};
-  } catch (_) {
-    return null;
-  }
+    final tmp = File('$path.tmp')..parent.createSync(recursive: true);
+    final out = tmp.openSync(mode: FileMode.write);
+    try {
+      out.writeStringSync('${jsonEncode({'scope': scopeKey})}\n');
+      programs.forEach((id, list) {
+        final line = jsonEncode([
+          names[id],
+          [
+            for (final p in list) ...[
+              p.startMs ~/ 1000,
+              p.stopMs ~/ 1000,
+              p.title,
+            ],
+          ],
+        ]);
+        out.writeStringSync('$line\n');
+      });
+      out.flushSync();
+    } finally {
+      out.closeSync();
+    }
+    // Rename is atomic: a box killed mid-write must not leave a truncated
+    // cache that decodes to nothing and costs another 40 MB download.
+    tmp.renameSync(path);
+    // Up to 1.8.10 every change of the playlist left a file of 30 MB behind.
+    for (final f in tmp.parent.listSync()) {
+      final name = f.path.substring(f.path.lastIndexOf('/') + 1);
+      if (f is File && name.startsWith('epg_guide_v2_')) f.deleteSync();
+    }
+  } catch (_) {}
 }
 
-// Isolate: parse programmes for the user's channels in
-// [now-pastHours, now+36h] and cache the result to disk.
-//
-// Only channels present in `names` are kept — on a typical playlist that skips
-// ~90% of the feed, which is what keeps a week-deep archive parse affordable on
-// a TV box. An empty `names` means "no playlist known yet": keep everything so
-// the guide still works instead of coming back blank.
-Future<Map<String, dynamic>> _parseAllPrograms(Map<String, dynamic> args) async {
-  final epgUrl = args['url'] as String;
-  final cachePath = args['cache'] as String?;
-  final pastHours = (args['pastHours'] as int?) ?? 6;
-  final scope = ((args['names'] as List?) ?? const []).cast<String>().toSet();
+typedef _ParseArgs = ({
+  String url,
+  String path,
+  Map<String, int> scope,
+  String scopeKey,
+  SendPort control,
+});
+
+// Isolate: download and parse the programmes of the user's channels, from as
+// far back as each of them needs to now+36h, and leave a copy on disk.
+Future<({Map<String, List<EpgProgram>> programs, int skewMs})>
+_parseAllPrograms(_ParseArgs args) async {
+  // Whoever starts to wait for the guide says so here.
+  var fast = false;
+  final control = ReceivePort()..listen((_) => fast = true);
+  args.control.send(control.sendPort);
   final client = http.Client();
   try {
     final response = await client
-        .send(http.Request('GET', Uri.parse(epgUrl)))
+        .send(http.Request('GET', Uri.parse(args.url)))
         .timeout(_connectTimeout);
     if (response.statusCode != 200) {
       throw Exception('Failed to download EPG: ${response.statusCode}');
@@ -700,49 +804,56 @@ Future<Map<String, dynamic>> _parseAllPrograms(Map<String, dynamic> args) async 
       } catch (_) {}
     }
     // A slow line is fine; a line that stops delivering altogether fails the
-    // download (and falls back to the disk copy) instead of hanging it.
-    Stream<List<int>> bytes = response.stream.timeout(_idleTimeout);
-    final limit = args['bytesPerSec'] as int?;
-    if (limit != null) bytes = throttled(bytes, limit);
-    if (epgUrl.endsWith('.gz')) {
-      bytes = bytes.transform(gzip.decoder);
-    }
+    // download (and leaves the disk copy in use) instead of hanging it.
+    final bytes = unzipped(
+      throttled(
+        response.stream.timeout(_idleTimeout),
+        _gentleBytesPerSec,
+        hurry: () => fast,
+      ),
+    );
     // The window is centred on corrected "now", so a wrong clock can't shift
     // the retained programmes out from under the guide.
-    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch + skewMs;
-    final lower = nowMs - pastHours * 3600 * 1000;
+    final nowMs = DateTime.now().millisecondsSinceEpoch + skewMs;
     final upper = nowMs + 36 * 3600 * 1000;
-    final idNames = <String, List<String>>{};
-    final idProgs = <String, List<Map<String, dynamic>>>{};
+    final names = <String, List<String>>{};
+    final lower = <String, int>{};
+    final programs = <String, List<EpgProgram>>{};
+    // News and serials repeat all week: one copy of each title will do.
+    final titles = <String, String>{};
     final current = StringBuffer();
+    var complete = false;
     await for (final line in bytes
-        .transform(utf8.decoder)
+        // One broken letter must not cost the whole guide.
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())) {
       current.writeln(line);
       if (line.contains('</channel>')) {
         final block = current.toString();
         current.clear();
         final id = _channelIdRegex.firstMatch(block)?.group(1);
-        if (id != null) {
-          final names = <String>[];
-          for (final dn in _displayNameRegex.allMatches(block)) {
-            final keys = _displayNameKeys(
-              (dn.group(1) ?? '').replaceAll(_tagRegex, ''),
-            );
-            for (final k in keys) {
-              if (k.isEmpty || names.contains(k)) continue;
-              if (scope.isNotEmpty && !scope.contains(k)) continue;
-              names.add(k);
-            }
+        if (id == null) continue;
+        final keys = <String>{};
+        var past = 0;
+        for (final dn in _displayNameRegex.allMatches(block)) {
+          final name = (dn.group(1) ?? '').replaceAll(_tagRegex, '');
+          for (final k in _displayNameKeys(name)) {
+            final hours = args.scope[k];
+            if (hours == null) continue;
+            keys.add(k);
+            past = max(past, hours);
           }
-          if (names.isNotEmpty) idNames[id] = names;
         }
+        if (keys.isEmpty) continue;
+        names[id] = keys.toList();
+        lower[id] = nowMs - past * 3600 * 1000;
       } else if (line.contains('</programme>')) {
         final block = current.toString();
         current.clear();
         final ch = _progChannelRegex.firstMatch(block)?.group(1);
         // Not one of the user's channels — skip before any further regex work.
-        if (ch == null || !idNames.containsKey(ch)) continue;
+        final from = lower[ch];
+        if (ch == null || from == null) continue;
         final sm = _progStartRegex.firstMatch(block);
         final em = _progStopRegex.firstMatch(block);
         if (sm == null || em == null) continue;
@@ -750,44 +861,50 @@ Future<Map<String, dynamic>> _parseAllPrograms(Map<String, dynamic> args) async 
         final stop = _parseXmltvTime(em.group(1)!, em.group(2));
         final sMs = start.millisecondsSinceEpoch;
         final eMs = stop.millisecondsSinceEpoch;
-        if (eMs <= lower || sMs >= upper) continue;
-        final title = (_titleRegex.firstMatch(block)?.group(1) ?? '')
-            .replaceAll(_tagRegex, '')
-            .trim();
-        (idProgs[ch] ??= []).add({'s': sMs, 'e': eMs, 't': _unescapeXml(title)});
+        if (eMs <= from || sMs >= upper || eMs <= sMs) continue;
+        final title = unescapeXml(
+          (_titleRegex.firstMatch(block)?.group(1) ?? '').replaceAll(
+            _tagRegex,
+            '',
+          ),
+        ).trim();
+        (programs[ch] ??= []).add(
+          EpgProgram.at(sMs, eMs, titles[title] ??= title),
+        );
+      } else if (line.contains('</tv>')) {
+        complete = true;
       }
     }
-    final out = <String, dynamic>{'names': idNames, 'progs': idProgs};
-    // Persist for fast cold starts (best-effort, still inside the isolate).
-    // The skew is deliberately not persisted — it is only valid for a live
-    // response, and a stale one would be worse than none.
-    if (cachePath != null) {
-      try {
-        final tmp = File('$cachePath.tmp');
-        tmp.parent.createSync(recursive: true);
-        tmp.writeAsStringSync(jsonEncode(out), flush: true);
-        // Rename is atomic: a box killed mid-write must not leave a truncated
-        // cache that decodes to nothing and costs another 40 MB download.
-        tmp.renameSync(cachePath);
-      } catch (_) {}
+    // A connection cut half-way can look like the end of the file. Half a guide
+    // must not replace the whole one.
+    if (!complete) throw Exception('EPG cut short');
+    final guide = <String, List<EpgProgram>>{};
+    for (final id in programs.keys.toList()) {
+      final list = _withoutOverlaps(
+        programs[id]!..sort((a, b) => a.startMs.compareTo(b.startMs)),
+      );
+      programs[id] = list;
+      _addToGuide(guide, names[id]!, list, nowMs);
     }
-    out['skew'] = skewMs;
-    return out;
+    if (guide.isEmpty) throw Exception('EPG has none of the channels');
+    _writeGuideFile(args.path, args.scopeKey, names, programs);
+    return (programs: guide, skewMs: skewMs);
   } finally {
     client.close();
+    control.close();
   }
 }
 
 /// Refreshes the global "now playing" map (normalized name -> current title).
 /// Derived from the shared guide cache — no separate download/parse. The derive
 /// always runs (it's cheap: just scanning the in-memory guide) so the catalog
-/// marquee reflects the *current* programme, not a stale snapshot. The heavy
-/// download/parse stays guarded by the guide cache (45 min memory / 6 h disk).
+/// marquee reflects the *current* programme, not a stale snapshot. Gentle: a
+/// channel may be opened long before the first download is through.
 Future<void> refreshNowPlaying(String epgUrl) async {
   final url = epgUrl.trim();
   if (url.isEmpty) return;
   try {
-    final guide = await fetchAllPrograms(url);
+    final guide = await fetchAllPrograms(url, gentle: true);
     nowPlaying.value = _deriveNowPlaying(guide);
     nowPlayingAt = DateTime.now();
   } catch (_) {}
@@ -798,22 +915,59 @@ Map<String, String> _deriveNowPlaying(Map<String, List<EpgProgram>> guide) {
   final now = epgNow();
   final out = <String, String>{};
   guide.forEach((name, programs) {
-    for (final p in programs) {
-      if (!p.start.isAfter(now) && p.stop.isAfter(now)) {
-        if (p.title.isNotEmpty) out[name] = p.title;
-        break;
-      }
-    }
+    final title = epgProgramAt(programs, now)?.title ?? '';
+    if (title.isNotEmpty) out[name] = title;
   });
   return out;
 }
 
-/// A single EPG programme (times in UTC).
+/// A single EPG programme (times in UTC). Kept as plain numbers: there are
+/// hundreds of thousands of them.
 class EpgProgram {
-  final DateTime start;
-  final DateTime stop;
+  final int startMs;
+  final int stopMs;
   final String title;
-  const EpgProgram(this.start, this.stop, this.title);
+  EpgProgram(DateTime start, DateTime stop, this.title)
+    : startMs = start.millisecondsSinceEpoch,
+      stopMs = stop.millisecondsSinceEpoch;
+  const EpgProgram.at(this.startMs, this.stopMs, this.title);
+
+  DateTime get start =>
+      DateTime.fromMillisecondsSinceEpoch(startMs, isUtc: true);
+  DateTime get stop => DateTime.fromMillisecondsSinceEpoch(stopMs, isUtc: true);
+}
+
+// Index of the first programme that ends after [ms]; [programs] are ordered and
+// don't overlap.
+int _firstEndingAfter(List<EpgProgram> programs, int ms) {
+  var lo = 0, hi = programs.length;
+  while (lo < hi) {
+    final mid = (lo + hi) >> 1;
+    programs[mid].stopMs > ms ? hi = mid : lo = mid + 1;
+  }
+  return lo;
+}
+
+/// What is on at [t], or null.
+EpgProgram? epgProgramAt(List<EpgProgram> programs, DateTime t) {
+  final ms = t.millisecondsSinceEpoch;
+  final i = _firstEndingAfter(programs, ms);
+  return i < programs.length && programs[i].startMs <= ms ? programs[i] : null;
+}
+
+/// The programmes that are on at some moment between [from] and [to].
+List<EpgProgram> epgProgramsBetween(
+  List<EpgProgram> programs,
+  DateTime from,
+  DateTime to,
+) {
+  final end = to.millisecondsSinceEpoch;
+  final first = _firstEndingAfter(programs, from.millisecondsSinceEpoch);
+  var last = first;
+  while (last < programs.length && programs[last].startMs < end) {
+    last++;
+  }
+  return programs.sublist(first, last);
 }
 
 final _channelIdRegex = RegExp(r'<channel id="([^"]+)"');
@@ -836,12 +990,6 @@ Future<List<EpgProgram>> fetchPrograms(
   return epgProgramsFor(guide, channelName);
 }
 
-EpgProgram _programFromMap(Map<String, dynamic> m) => EpgProgram(
-  DateTime.fromMillisecondsSinceEpoch(m['s'] as int, isUtc: true),
-  DateTime.fromMillisecondsSinceEpoch(m['e'] as int, isUtc: true),
-  m['t'] as String,
-);
-
 DateTime _parseXmltvTime(String digits, String? tz) {
   var dt = DateTime.utc(
     int.parse(digits.substring(0, 4)),
@@ -860,13 +1008,26 @@ DateTime _parseXmltvTime(String digits, String? tz) {
   return dt;
 }
 
-String _unescapeXml(String s) => s
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&apos;', "'")
-    .replaceAll('&#39;', "'");
+final _entityRegex = RegExp(r'&(#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|\w{2,6});');
+const _entities = {
+  'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'", 'nbsp': ' ',
+  'laquo': '«', 'raquo': '»', 'ndash': '–', 'mdash': '—', 'hellip': '…',
+};
+
+/// Twice, because some titles come escaped twice ("&amp;#039;").
+String unescapeXml(String s) {
+  for (var pass = 0; pass < 2 && s.contains('&'); pass++) {
+    s = s.replaceAllMapped(_entityRegex, (m) {
+      final e = m.group(1)!;
+      if (e[0] != '#') return _entities[e] ?? m.group(0)!;
+      final hex = e[1] == 'x' || e[1] == 'X';
+      final code = int.parse(e.substring(hex ? 2 : 1), radix: hex ? 16 : 10);
+      final valid = code > 31 && code < 0x110000 && (code & 0xfff800) != 0xd800;
+      return valid ? String.fromCharCode(code) : ' ';
+    });
+  }
+  return s;
+}
 
 Map<String, String> _parseLogos(String xml) {
   final map = <String, String>{};

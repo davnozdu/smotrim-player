@@ -19,11 +19,6 @@ import 'support/fake_exo.dart';
 
 final exo = FakeExo();
 
-/// When each stream was asked whether it is alive.
-final checks = <({DateTime at, String url})>[];
-var running = 0;
-var mostAtOnce = 0;
-
 Channel channel(String name, String url, {String group = 'tv'}) => Channel(
   id: name.hashCode,
   name: name,
@@ -54,14 +49,6 @@ Future<void> open(
       home: Player(
         channel: channels.first,
         playlist: channels,
-        checkStream: (url, {headers = const {}}) async {
-          checks.add((at: clock.now(), url: url));
-          running++;
-          if (running > mostAtOnce) mostAtOnce = running;
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-          running--;
-          return !url.contains('dead') && exo.net == Net.up;
-        },
         settings: Settings(
           resumePlayback: false,
           epgUrl: '',
@@ -96,7 +83,6 @@ Future<void> close(WidgetTester t) async {
 }
 
 Finder tile(Channel c) => find.text(c.name);
-Finder dot(Channel c) => find.byKey(ValueKey('alive ${c.name}'));
 bool shown(Finder f) => f.evaluate().isNotEmpty;
 
 void main() {
@@ -113,21 +99,38 @@ void main() {
           (_) async => throw PlatformException(code: 'no storage'),
         );
     exo.reset();
-    checks.clear();
-    running = mostAtOnce = 0;
   });
 
-  testWidgets('offered after 3 s, with a green dot for the living', (t) async {
-    await open(t, [dead, tnt, hd, fhd, uhd]);
+  testWidgets('offered after 3 s, the lightest first', (t) async {
+    await open(t, [dead, tnt, uhd, fhd, hd]);
     final took = await secondsUntil(t, () => shown(tile(hd)));
     expect(took, inInclusiveRange(3, 4));
     expect(shown(tile(tnt)), isFalse);
-    expect(shown(dot(hd)), isFalse); // not known yet
-    await wait(t, 1.5);
-    expect(shown(dot(hd)), isTrue);
-    expect(shown(dot(uhd)), isTrue);
-    expect(shown(dot(fhd)), isFalse);
-    expect(mostAtOnce, lessThanOrEqualTo(2));
+    double left(Channel c) => t.getTopLeft(tile(c)).dx;
+    expect(left(hd), lessThan(left(fhd)));
+    expect(left(fhd), lessThan(left(uhd)));
+    await close(t);
+  });
+
+  // The provider allows two streams at a time and complains about the third.
+  testWidgets('the offered streams are never contacted', (t) async {
+    await open(t, [dead, hd, fhd, uhd]);
+    await wait(t, 120);
+    expect(shown(tile(hd)), isTrue);
+    expect(exo.loads.map((l) => l.url).toSet(), {dead.url});
+    await close(t);
+  });
+
+  testWidgets('a slow first start offers the lightest one', (t) async {
+    exo.net = Net.slow;
+    await open(t, [hd, uhd, ntv]);
+    final took = await secondsUntil(t, () => shown(tile(ntv)));
+    expect(took, inInclusiveRange(3, 4));
+    expect(find.textContaining('slow internet'), findsOneWidget);
+    await wait(t, 1);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pump(const Duration(milliseconds: 100));
+    expect(exo.current.url, contains('/ntv/'));
     await close(t);
   });
 
@@ -143,26 +146,6 @@ void main() {
     await wait(t, 1);
     expect(shown(tile(hd)), isFalse);
     expect(exo.current.url, contains('/ntv/')); // still the same stream
-    await close(t);
-  });
-
-  testWidgets('nothing is searched or checked while it plays', (t) async {
-    await open(t, [ntv, hd, uhd]);
-    await wait(t, 120);
-    expect(checks, isEmpty);
-    expect(shown(tile(hd)), isFalse);
-    await close(t);
-  });
-
-  testWidgets('checks stop with the trouble and are rare meanwhile', (t) async {
-    await open(t, [dead, hd, uhd]);
-    await wait(t, 34);
-    expect(checks.length, inInclusiveRange(4, 8)); // 2 streams, every 10 s
-    await t.sendKeyEvent(LogicalKeyboardKey.enter);
-    await secondsUntil(t, () => exo.playing);
-    final before = checks.length;
-    await wait(t, 60);
-    expect(checks, hasLength(before));
     await close(t);
   });
 
@@ -195,15 +178,6 @@ void main() {
     await close(t);
   });
 
-  testWidgets('OK takes a living one even if a dead one is first', (t) async {
-    await open(t, [dead, channel('НТВ SD', 'dead-sd'), hd]);
-    await wait(t, 6);
-    await t.sendKeyEvent(LogicalKeyboardKey.enter);
-    await secondsUntil(t, () => exo.playing);
-    expect(exo.current.url, contains('/hd/'));
-    await close(t);
-  });
-
   testWidgets('up and down still change channels', (t) async {
     await open(t, [dead, tnt, hd]);
     await wait(t, 6);
@@ -230,10 +204,13 @@ void main() {
     await close(t);
   });
 
-  testWidgets('says so when the others are dead as well', (t) async {
-    await open(t, [dead, fhd]);
-    await wait(t, 6);
-    expect(find.textContaining('do not respond either'), findsOneWidget);
+  testWidgets('without a connection it says so', (t) async {
+    await open(t, [ntv, hd]);
+    await wait(t, 20);
+    exo.net = Net.refused;
+    await secondsUntil(t, () => shown(tile(hd)));
+    await wait(t, 5);
+    expect(find.textContaining('No connection to the server'), findsOneWidget);
     await close(t);
   });
 
@@ -255,15 +232,6 @@ void main() {
       await close(t);
     });
 
-    testWidgets('goes to the first one that works', (t) async {
-      await open(t, [dead, channel('НТВ SD', 'dead-sd'), hd, uhd], auto: true);
-      final took = await secondsUntil(t, () => exo.playing);
-      printOnFailure('took $took s');
-      expect(took, lessThanOrEqualTo(6));
-      expect(exo.current.url, contains('/hd/'));
-      await close(t);
-    });
-
     testWidgets('never to a channel that is only similar', (t) async {
       await open(t, [dead, channel('НТВ +0 (Липецк)', 'lip')], auto: true);
       await wait(t, 20);
@@ -272,17 +240,41 @@ void main() {
       await close(t);
     });
 
-    testWidgets('does not run in circles', (t) async {
-      // The check finds them fine, yet neither plays.
+    testWidgets('tries each once and does not run in circles', (t) async {
       exo.stuckUrls.addAll(['/ntv/', '/hd/', '/uhd/']);
       await open(t, [ntv, hd, uhd], auto: true);
-      await wait(t, 120);
-      final urls = [for (final l in exo.loads) l.url];
-      var switches = 0;
-      for (var i = 1; i < urls.length; i++) {
-        if (urls[i] != urls[i - 1]) switches++;
-      }
-      expect(switches, 2);
+      await wait(t, 180);
+      final switched = [
+        for (final (i, l) in exo.loads.indexed)
+          if (i > 0 && l.url != exo.loads[i - 1].url) l.at,
+      ];
+      expect(switched, hasLength(2));
+      expect(
+        switched[1].difference(switched[0]),
+        greaterThanOrEqualTo(const Duration(seconds: 2)),
+      );
+      await close(t);
+    });
+
+    testWidgets('starts with the lightest, whatever the order', (t) async {
+      await open(t, [dead, uhd, fhd, hd], auto: true);
+      final took = await secondsUntil(t, () => exo.playing);
+      printOnFailure('took $took s');
+      expect(took, lessThanOrEqualTo(5));
+      expect(exo.current.url, contains('/hd/'));
+      expect(exo.loads.map((l) => l.url).toSet(), hasLength(2));
+      await close(t);
+    });
+
+    testWidgets('goes to a lighter stream on a slow line', (t) async {
+      exo.net = Net.slow;
+      await open(t, [uhd, hd, ntv], auto: true);
+      await secondsUntil(t, () => exo.current.url!.contains('/ntv/'));
+      expect(exo.current.url, contains('/ntv/'));
+      final loads = exo.loads.length;
+      await wait(t, 60); // and stays there
+      expect(exo.loads.skip(loads).map((l) => l.url).toSet().length, lessThan(2));
+      expect(exo.current.url, contains('/ntv/'));
       await close(t);
     });
 
@@ -305,6 +297,7 @@ void main() {
         await secondsUntil(t, () => exo.playing),
         lessThanOrEqualTo(4),
       );
+      expect(exo.loads.map((l) => l.url).toSet(), {ntv.url});
       await close(t);
     });
   });

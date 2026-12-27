@@ -56,6 +56,16 @@ class S {
     'У этого канала нет архива — включён эфир',
     'У цього каналу немає архіву — увімкнено ефір',
   );
+  String get archiveFailed => _t(
+    'This recording did not open — playing live',
+    'Запись не открылась — включён эфир',
+    'Запис не відкрився — увімкнено ефір',
+  );
+  String get archiveRefused => _t(
+    'Recordings did not open last time',
+    'В прошлый раз запись не открылась',
+    'Минулого разу запис не відкрився',
+  );
   String get selectAudio => _t('Select audio', 'Выбор аудио', 'Вибір аудіо');
   String get loadingGuide => _t(
     'Loading the guide…',
@@ -616,19 +626,19 @@ class S {
     'Очікуємо запуск мережі та необхідних компонентів…',
   );
   String get reconnecting => _t(
-    'Stream interrupted, reconnecting…',
-    'Поток прервался, переподключаемся…',
-    'Потік перервався, перепідключаємося…',
+    'Stream interrupted or slow internet, reconnecting…',
+    'Поток прервался либо слабый интернет, переподключаемся…',
+    'Потік перервався або слабкий інтернет, перепідключаємося…',
   );
   String get otherStreams => _t(
-    'Other streams of this channel:',
-    'Другие потоки этого канала:',
-    'Інші потоки цього каналу:',
+    'Stream interrupted or slow internet. Try another option:',
+    'Поток прервался либо слабый интернет. Попробуйте другой вариант:',
+    'Потік перервався або слабкий інтернет. Спробуйте інший варіант:',
   );
-  String get otherStreamsDead => _t(
-    'The other streams do not respond either. Check the internet.',
-    'Другие потоки тоже не отвечают. Проверьте интернет.',
-    'Інші потоки теж не відповідають. Перевірте інтернет.',
+  String get serverUnreachable => _t(
+    'No connection to the server. Check the internet.',
+    'Нет связи с сервером. Проверьте интернет.',
+    'Немає зв’язку із сервером. Перевірте інтернет.',
   );
   String get autoSwitchStream => _t(
     'Switch streams automatically',
@@ -636,9 +646,9 @@ class S {
     'Перемикати потік автоматично',
   );
   String get autoSwitchStreamSub => _t(
-    'If a channel hangs, open another stream of it that works',
-    'Если канал завис — включить другой его поток, который работает',
-    'Якщо канал завис — увімкнути інший його потік, який працює',
+    'If a channel hangs or loads slowly, open its lightest stream',
+    'Если канал завис или долго грузится — включить самый лёгкий поток',
+    'Якщо канал завис або довго вантажиться — увімкнути найлегший потік',
   );
   String get autostartMenu => _t('Menu', 'Меню', 'Меню');
   String get autostartLast =>
