@@ -672,9 +672,9 @@ class S {
   String get steadyMode =>
       _t('Steady mode (beta)', 'Стабильный режим (бета)', 'Стабільний режим (бета)');
   String get steadyModeSub => _t(
-    'For a bad connection: a bigger reserve of video. Live channels run about half a minute later',
-    'Для плохого интернета: больше запас видео. Эфир отстаёт примерно на полминуты больше',
-    'Для поганого інтернету: більший запас відео. Ефір відстає приблизно на пів хвилини більше',
+    'For a bad connection: a bigger reserve of video, for channels and recordings. Live channels run about half a minute later',
+    'Для плохого интернета: больше запас видео у каналов и записей. Эфир отстаёт примерно на полминуты больше',
+    'Для поганого інтернету: більший запас відео у каналів і записів. Ефір відстає приблизно на пів хвилини більше',
   );
   String get autostartMenu => _t('Menu', 'Меню', 'Меню');
   String get autostartLast =>

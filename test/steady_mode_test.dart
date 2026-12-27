@@ -162,7 +162,7 @@ void main() {
     await wait(t, 3);
     expect(exo.playing, isTrue);
     expect(kept, isTrue);
-    expect(keeper.opened.last, (url: address(1), again: true));
+    expect(keeper.opened.last, (url: address(1), again: true, whole: false));
     await close(t);
   });
 
@@ -194,16 +194,90 @@ void main() {
     await close(t);
   });
 
-  testWidgets('a recording plays directly', (t) async {
-    await open(
+  group('a recording', () {
+    int utcOf(String url) => int.parse(Uri.parse(url).queryParameters['utc']!);
+    final start = DateTime.now().subtract(const Duration(hours: 5));
+
+    testWidgets('goes through the keeper too, from the start of its window', (
       t,
-      archiveStart: clock.now().subtract(const Duration(hours: 5)),
-    );
-    await wait(t, 3);
-    expect(exo.playing, isTrue);
-    expect(exo.loads.last.url, contains('utc='));
-    expect(keeper.opened, isEmpty);
-    await close(t);
+    ) async {
+      await open(t, steady: false, archiveStart: start);
+      await wait(t, 3);
+      final direct = utcOf(exo.loads.last.url);
+      await close(t);
+      await open(t, archiveStart: start);
+      await wait(t, 3);
+      expect(exo.playing, isTrue);
+      expect(kept, isTrue);
+      expect(keeper.opened.single.whole, isTrue);
+      // Left to itself the player starts 30 s into the window, and is given
+      // one that begins as much earlier. The keeper's starts where it should.
+      expect(utcOf(keeper.opened.single.url) - direct, 30);
+      await close(t);
+    });
+
+    testWidgets('-30 s goes back 30 s', (t) async {
+      await open(t, archiveStart: start);
+      await wait(t, 60);
+      final played = exo.current.position.inSeconds;
+      expect(played, greaterThan(50));
+      for (final k in [
+        LogicalKeyboardKey.select, // controls, on "pause"
+        LogicalKeyboardKey.arrowLeft,
+        LogicalKeyboardKey.arrowLeft,
+        LogicalKeyboardKey.select,
+      ]) {
+        await t.sendKeyEvent(k);
+      }
+      await wait(t, 3);
+      expect(keeper.opened, hasLength(2));
+      expect(
+        utcOf(keeper.opened.last.url) - utcOf(keeper.opened.first.url),
+        closeTo(played - 30, 7),
+      );
+      expect(exo.playing, isTrue);
+      await close(t);
+    });
+
+    testWidgets('a short outage is left to the keeper, a long one is not', (
+      t,
+    ) async {
+      await open(t, archiveStart: start);
+      await wait(t, 30);
+      exo.net = Net.refused;
+      await wait(t, 45);
+      expect(exo.playing, isFalse);
+      expect(exo.loads, hasLength(1));
+      final played = exo.current.position.inSeconds;
+      await wait(t, 90);
+      exo.net = Net.up;
+      expect(await secondsUntil(t, () => exo.playing), lessThan(5));
+      // Asked for anew where it froze: the old window has moved on.
+      final last = exo.loads.last.url;
+      final direct = !last.startsWith(FakeKeeper.base);
+      expect(
+        utcOf(direct ? last : keeper.opened.last.url) +
+            (direct ? 30 : 0) -
+            utcOf(keeper.opened.first.url),
+        closeTo(played, 7),
+      );
+      await close(t);
+    });
+
+    testWidgets('the keeper cannot handle plays directly, same moment', (
+      t,
+    ) async {
+      exo.stuckUrls.add(FakeKeeper.base);
+      await open(t, archiveStart: start);
+      await wait(t, 1);
+      final first = utcOf(keeper.opened.single.url);
+      keeper.unfit.add(keeper.opened.single.url);
+      expect(await secondsUntil(t, () => exo.playing), lessThan(3));
+      expect(utcOf(exo.loads.last.url) + 30, closeTo(first, 7));
+      expect(keeper.open_, isNull);
+      expect(keeper.opened, hasLength(1));
+      await close(t);
+    });
   });
 
   testWidgets('asleep nothing is kept, awake it starts at the live edge', (
@@ -229,7 +303,7 @@ void main() {
     }
     await wait(t, 3);
     expect(exo.playing, isTrue);
-    expect(keeper.opened.last, (url: address(1), again: false));
+    expect(keeper.opened.last, (url: address(1), again: false, whole: false));
     await close(t);
   });
 }

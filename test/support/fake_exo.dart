@@ -268,7 +268,7 @@ class FakeKeeper extends StreamKeeper {
   final FakeExo exo;
   static const base = 'http://127.0.0.1:1/';
 
-  final opened = <({String url, bool again})>[];
+  final opened = <({String url, bool again, bool whole})>[];
   String? open_;
   bool broken = false;
   final unfit = <String>{};
@@ -282,9 +282,10 @@ class FakeKeeper extends StreamKeeper {
     String url,
     Map<String, String> headers, {
     bool again = false,
+    bool whole = false,
   }) async {
     if (broken) throw const SocketException('no server');
-    opened.add((url: url, again: again));
+    opened.add((url: url, again: again, whole: whole));
     return open_ = '$base${opened.length}/live.m3u8';
   }
 

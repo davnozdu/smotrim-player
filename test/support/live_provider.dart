@@ -200,8 +200,19 @@ class KeeperBench {
   final trouble = <bool>[];
   final unfit = <String>[];
 
-  Viewer open({int id = 1, bool again = false, String? url}) {
-    keeper.open(id, url ?? provider.url, const {'X-Mine': '1'}, again: again);
+  Viewer open({
+    int id = 1,
+    bool again = false,
+    bool whole = false,
+    String? url,
+  }) {
+    keeper.open(
+      id,
+      url ?? provider.url,
+      const {'X-Mine': '1'},
+      again: again,
+      whole: whole,
+    );
     return Viewer('${keeper.base}/$id/live.m3u8');
   }
 }

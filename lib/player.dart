@@ -102,6 +102,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // until the picture moves again: where a stream starts is only known to half
   // a segment, and worked out anew for every try it crept forward each time.
   int? _archiveResumeAt;
+  // This channel's recordings are nothing for the keeper.
+  bool _archiveUnfit = false;
   // How far into a fresh archive window the player starts (measured).
   Duration _archiveLead = const Duration(seconds: 30);
   // This channel's segment grid, learnt from the last archive playlist.
@@ -452,6 +454,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _archiveStartEpoch = null;
       _archiveTrack = null;
       _archiveResumeAt = null;
+      _archiveUnfit = false;
       _pausedAt = null;
       _pendingSeek = 0;
       _seekDebounce?.cancel();
@@ -727,7 +730,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // Nothing has been set up yet — nothing to watch over.
     if (_dataSource == null) return;
     if (_kept != null && StreamKeeper.instance.isUnfit(_source!)) {
-      _setup(_source!, true); // nothing for the keeper: directly, then
+      // Nothing for the keeper: directly, then.
+      if (!_archiveMode) {
+        _setup(_source!, true);
+      } else if (!_archiveUnfit) {
+        _archiveUnfit = true; // another window, see [_startArchive]
+        _startArchive(_archiveNowSec(), userAction: false);
+      }
       return;
     }
     final video = _controller?.videoPlayerController;
@@ -822,6 +831,14 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       StreamKeeper.instance.troubled &&
       clock.now().difference(_lastProgress) < _keeperPatience;
 
+  // Whether the keeper is to stand between the player and [url].
+  bool _keeps(String url) =>
+      widget.settings.steadyMode &&
+      _isLive &&
+      _reconnectAttempts <= _keeperTries &&
+      _formatOf(url) == BetterPlayerVideoFormat.hls &&
+      !StreamKeeper.instance.isUnfit(url);
+
   // Our address for [url], if the keeper is to stand in between.
   Future<String?> _keep(
     String url,
@@ -829,18 +846,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     bool live,
     bool again,
   ) async {
-    if (!widget.settings.steadyMode ||
-        !live ||
-        !_isLive ||
-        _archiveMode ||
-        _reconnectAttempts > _keeperTries ||
-        _formatOf(url) != BetterPlayerVideoFormat.hls ||
-        StreamKeeper.instance.isUnfit(url)) {
-      return null;
-    }
+    if (!live || !_keeps(url) || (_archiveMode && _archiveUnfit)) return null;
     try {
       return await StreamKeeper.instance
-          .open(url, headers, again: again)
+          .open(url, headers, again: again, whole: _archiveMode)
           .timeout(const Duration(seconds: 2));
     } catch (_) {
       return null;
@@ -1299,7 +1308,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   void _trackArchive() {
     final track = _archiveTrack;
     if (!_archiveMode || _archiveStartEpoch == null || track == null) return;
-    if (_dataSource?.url != _archiveUrl) return;
+    if (_dataSource == null || _source != _archiveUrl) return;
     final v = _controller?.videoPlayerController?.value;
     if (v == null || !v.initialized) return;
     // Loaded but not asked for its position yet: this zero is no position, and
@@ -1313,7 +1322,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     );
     // Where this stream started inside its window: the next request aims
     // exactly that much earlier.
-    if (firstLook && track.measuredLead != null) {
+    if (firstLook && track.measuredLead != null && _kept == null) {
       // The player always starts on a segment boundary; the first sample can
       // be up to a tick late, so round to whole segments.
       final seg = _archiveSegMs ?? 10000;
@@ -1404,9 +1413,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       if (target < oldest) target = oldest;
     }
     // The player starts [_archiveLead] into the window, so the window has to
-    // start that much before the target.
+    // start that much before the target. The keeper makes it start at once.
+    final kept = _keeps(_ch.url ?? '') && !_archiveUnfit;
+    final lead = kept ? Duration.zero : _archiveLead;
     final utc = archiveRequestUtc(
-      landingSec: target - _archiveLead.inSeconds,
+      landingSec: target - lead.inSeconds,
       gridOffsetMs: _archiveGridMs,
       segmentMs: _archiveSegMs,
       roundUp: roundUp,
@@ -1483,7 +1494,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _archiveStartEpoch = first != null
         ? first ~/ 1000
         : utc + ((_archiveSegMs ?? 10000) ~/ 2000);
-    _archiveTrack = ArchiveTracker(_archiveLead);
+    _archiveTrack = ArchiveTracker(lead);
     _archiveUrl = url;
     await _setup(url, true); // a timeshift is a live-style playlist
   }

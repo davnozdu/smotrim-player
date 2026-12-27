@@ -295,10 +295,14 @@ Stream<List<int>> throttled(
 }) async* {
   await for (final chunk in source) {
     yield chunk;
-    if (hurry != null && hurry()) continue;
-    await Future<void>.delayed(
-      Duration(microseconds: chunk.length * 1000000 ~/ bytesPerSec),
-    );
+    // In short rests: a piece can be a megabyte, and whoever comes for the
+    // guide meanwhile must not wait out all of it.
+    var rest = chunk.length * 1000 ~/ bytesPerSec;
+    while (rest > 0 && !(hurry?.call() ?? false)) {
+      final nap = rest < 200 ? rest : 200;
+      await Future<void>.delayed(Duration(milliseconds: nap));
+      rest -= nap;
+    }
   }
 }
 

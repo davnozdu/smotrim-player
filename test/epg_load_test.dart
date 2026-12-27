@@ -189,6 +189,22 @@ void main() {
     expect(requests, 1);
   });
 
+  test('even in the middle of one big piece', () async {
+    var hurry = false;
+    final w = Stopwatch()..start();
+    Timer(const Duration(milliseconds: 300), () => hurry = true);
+    final pieces = await throttled(
+      Stream.fromIterable([
+        List.filled(1000000, 0),
+        [1],
+      ]),
+      200 * 1024, // five seconds for the first piece
+      hurry: () => hurry,
+    ).length;
+    expect(pieces, 2);
+    expect(w.elapsed, lessThan(const Duration(seconds: 2)));
+  });
+
   test('of two feeds with one name the living one is taken', () {
     EpgProgram p(int h) => EpgProgram(
       _now.add(Duration(hours: h)),

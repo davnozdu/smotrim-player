@@ -42,10 +42,14 @@ class StreamKeeper {
   /// on where the player left off, if this is what it was keeping. Whatever
   /// else was kept is let go at once. The provider isn't asked for anything
   /// until the player is.
+  ///
+  /// [whole]: a recording. It is played from the first segment of its playlist,
+  /// not from a minute before the last.
   Future<String> open(
     String url,
     Map<String, String> headers, {
     bool again = false,
+    bool whole = false,
   }) async {
     final id = ++_lastId;
     final ({SendPort port, String base}) server;
@@ -59,7 +63,13 @@ class StreamKeeper {
     if (id == _lastId) {
       _open = (id: id, address: address);
       _troubled.clear();
-      server.port.send((id: id, url: url, headers: headers, again: again));
+      server.port.send((
+        id: id,
+        url: url,
+        headers: headers,
+        again: again,
+        whole: whole,
+      ));
     }
     return address;
   }
@@ -111,8 +121,9 @@ class StreamKeeper {
                   String url,
                   Map<String, String> headers,
                   bool again,
+                  bool whole,
                 });
-        server.open(m.id, m.url, m.headers, again: m.again);
+        server.open(m.id, m.url, m.headers, again: m.again, whole: m.whole);
       }
     });
   }
@@ -150,6 +161,7 @@ class KeeperServer {
     String url,
     Map<String, String> headers, {
     bool again = false,
+    bool whole = false,
   }) {
     final before = _session;
     if (again &&
@@ -159,7 +171,7 @@ class KeeperServer {
       _session = _Session(id, before.stream..ranDry(), before.stream.nextToRead);
     } else {
       before?.stream.close();
-      _session = _Session(id, KeptStream(Uri.parse(url), headers), 0);
+      _session = _Session(id, KeptStream(Uri.parse(url), headers, whole: whole), 0);
     }
     final session = _session!;
     session.stream.onTrouble = (troubled) => onTrouble?.call(id, troubled);
@@ -397,8 +409,16 @@ class KeptSegment {
 
 /// The provider's side: follows the playlist, fetches the segments, holds them.
 class KeptStream {
-  KeptStream(this.source, this.headers, {this.maxBytes = 32 << 20});
+  KeptStream(
+    this.source,
+    this.headers, {
+    this.whole = false,
+    this.maxBytes = 32 << 20,
+  });
   final Uri source;
+
+  /// Begin at the first segment on offer, however far back.
+  final bool whole;
   final Map<String, String> headers;
 
   /// Beyond this much unread video the download waits.
@@ -627,7 +647,8 @@ class KeptStream {
     if (known == null) {
       var seconds = 0.0;
       from = items.length;
-      while (from > 0 && seconds + items[from - 1].seconds <= _startBack) {
+      final back = whole ? double.infinity : _startBack;
+      while (from > 0 && seconds + items[from - 1].seconds <= back) {
         seconds += items[--from].seconds;
       }
       from = min(from, items.length - 1);

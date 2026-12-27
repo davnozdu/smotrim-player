@@ -23,6 +23,25 @@ void main() {
     expect(bench.trouble, isEmpty);
   });
 
+  test('a recording is taken from the very start of its window', () async {
+    // Ten segments of ten seconds; live starts a minute back in such a list.
+    bench.provider.special = (r) {
+      if (!r.uri.path.endsWith('.m3u8')) return false;
+      r.response.write(
+        '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:100\n'
+        '${[for (var s = 100; s < 110; s++) '#EXTINF:10.0,\n$s.ts\n'].join()}',
+      );
+      return true;
+    };
+    final live = bench.open();
+    await live.watch(until: 2);
+    expect(live.seen, [104, 105]);
+    final recording = bench.open(id: 2, whole: true);
+    await recording.watch(until: 3);
+    expect(recording.seen, [100, 101, 102]);
+    expect(recording.firstList.length, lessThanOrEqualTo(3)); // played from there
+  });
+
   test('a cut segment goes on where it stopped', () async {
     bench.provider.cutOnce.addAll([for (var i = 95; i < 110; i += 2) i]);
     final v = bench.open();
