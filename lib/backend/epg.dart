@@ -264,6 +264,21 @@ const _guideStaleTtl = Duration(hours: 36);
 // screen waiting on it) until the OS gives up, which can take hours.
 const _connectTimeout = Duration(seconds: 20);
 const _idleTimeout = Duration(seconds: 30);
+// The week guide is close to 40 MB. Pulled at full speed it takes the line away
+// from the channel being watched; at 1.6 Mbit/s it is there in about 3 minutes
+// and a stream on an ordinary connection doesn't notice.
+const _gentleBytesPerSec = 200 * 1024;
+
+/// Passes [source] through no faster than [bytesPerSec]. While it waits, the
+/// source is paused, so the sender is slowed down as well.
+Stream<List<int>> throttled(Stream<List<int>> source, int bytesPerSec) async* {
+  await for (final chunk in source) {
+    yield chunk;
+    await Future<void>.delayed(
+      Duration(microseconds: chunk.length * 1000000 ~/ bytesPerSec),
+    );
+  }
+}
 
 /// How far back a guide keeps programmes. The archive EPG carries 8 days of
 /// past schedule and is the source for the 7-day archive list, so it is parsed
@@ -380,9 +395,12 @@ class _DiskGuide {
 /// playback a download+parse competes with the video for RAM on a 2 GB box.
 /// It then serves whatever is already in memory (even if past its TTL) and
 /// never starts a download.
+///
+/// [gentle] caps the download speed, for callers with a stream playing.
 Future<Map<String, List<EpgProgram>>> fetchAllPrograms(
   String epgUrl, {
   bool cachedOnly = false,
+  bool gentle = false,
 }) async {
   final url = epgUrl.trim();
   if (url.isEmpty) return {};
@@ -410,7 +428,7 @@ Future<Map<String, List<EpgProgram>>> fetchAllPrograms(
   if (_guideInflight != null && _guideInflightKey == key) {
     return _guideInflight!;
   }
-  final future = _loadGuide(url, key, scope);
+  final future = _loadGuide(url, key, scope, gentle);
   _guideInflight = future;
   _guideInflightKey = key;
   try {
@@ -427,6 +445,7 @@ Future<Map<String, List<EpgProgram>>> _loadGuide(
   String url,
   String key,
   Set<String> scope,
+  bool gentle,
 ) async {
   // 2) On-disk copy from a previous run. Served at once, whatever its age —
   //    an older copy still describes the week — and refreshed behind the
@@ -443,7 +462,7 @@ Future<Map<String, List<EpgProgram>>> _loadGuide(
     return disk.guide;
   }
   // 3) Nothing cached: download + parse + persist — all inside the isolate.
-  final data = await _downloadGuide(url, key, scope);
+  final data = await _downloadGuide(url, key, scope, gentle: gentle);
   if (data == null) {
     // No usable connection. A guide from yesterday is still right about what
     // is on today (the feed covers 36 h ahead) — far better than a blank grid
@@ -461,8 +480,9 @@ Future<Map<String, List<EpgProgram>>> _loadGuide(
 Future<Map<String, dynamic>?> _downloadGuide(
   String url,
   String key,
-  Set<String> scope,
-) async {
+  Set<String> scope, {
+  required bool gentle,
+}) async {
   final cachePath = (await _guideCacheFile(key)).path;
   try {
     return await compute(_parseAllPrograms, {
@@ -470,6 +490,7 @@ Future<Map<String, dynamic>?> _downloadGuide(
       'cache': cachePath,
       'pastHours': _pastWindowFor(url).inHours,
       'names': scope.toList(),
+      if (gentle) 'bytesPerSec': _gentleBytesPerSec,
     });
   } catch (_) {
     return null;
@@ -477,9 +498,9 @@ Future<Map<String, dynamic>?> _downloadGuide(
 }
 
 // Background refresh of a stale on-disk guide. Never throws: the caller already
-// has a usable copy on screen.
+// has a usable copy on screen — so nobody is waiting, and it can take its time.
 Future<void> _refreshGuide(String url, String key, Set<String> scope) async {
-  final data = await _downloadGuide(url, key, scope);
+  final data = await _downloadGuide(url, key, scope, gentle: true);
   if (data == null) return;
   _applyFresh(key, data);
 }
@@ -681,6 +702,8 @@ Future<Map<String, dynamic>> _parseAllPrograms(Map<String, dynamic> args) async 
     // A slow line is fine; a line that stops delivering altogether fails the
     // download (and falls back to the disk copy) instead of hanging it.
     Stream<List<int>> bytes = response.stream.timeout(_idleTimeout);
+    final limit = args['bytesPerSec'] as int?;
+    if (limit != null) bytes = throttled(bytes, limit);
     if (epgUrl.endsWith('.gz')) {
       bytes = bytes.transform(gzip.decoder);
     }

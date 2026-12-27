@@ -34,6 +34,11 @@ class Channel {
     this.catchupDays,
   });
 
+  /// [sourceId] of films from the provider's library: they play like any other
+  /// film but are not in the database, so nothing can be stored about them
+  /// there (favourites, for one).
+  static const portalSource = -1;
+
   /// Whether the archive can be offered for this channel.
   bool get hasCatchup => catchupDays == null || catchupDays! > 0;
 }

@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:better_player_plus/better_player_plus.dart';
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -12,6 +14,7 @@ import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/models/channel.dart';
+import 'package:open_tv/models/channel_http_headers.dart';
 import 'package:open_tv/models/id_data.dart';
 import 'package:open_tv/models/media_type.dart';
 import 'package:open_tv/models/settings.dart';
@@ -61,7 +64,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       widget.playlist ?? [widget.channel];
   late int _index = widget.playlistIndex
       .clamp(0, (widget.playlist?.length ?? 1) - 1);
-  bool _zapping = false;
+  // Set while channel keys are being pressed in quick succession: only the
+  // channel the viewer stops on is loaded.
+  Timer? _zapTimer;
+  DateTime? _lastZap;
 
   // Custom TV-friendly controls overlay
   bool _controlsVisible = false;
@@ -82,6 +88,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // The stream [_archiveTrack] belongs to. Until the player has been handed
   // it, the position on screen is still the previous stream's.
   String? _archiveUrl;
+  // The archive moment a broken stream has to come back to. Held from the break
+  // until the picture moves again: where a stream starts is only known to half
+  // a segment, and worked out anew for every try it crept forward each time.
+  int? _archiveResumeAt;
   // How far into a fresh archive window the player starts (measured).
   Duration _archiveLead = const Duration(seconds: 30);
   // This channel's segment grid, learnt from the last archive playlist.
@@ -109,7 +119,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // Last watchdog sample; null right after a (re)load.
   Duration? _lastPos;
   Duration? _lastAhead;
-  DateTime _lastProgress = DateTime.now();
+  Duration? _lastEnd;
+  // When the picture last moved, and when data last came in. Together they
+  // tell a dead connection from a slow one (see [_checkAlive]).
+  DateTime _lastProgress = clock.now();
+  DateTime _lastData = clock.now();
   // Whether the current stream has played at all since it was (re)loaded.
   bool _progressSinceSetup = false;
   bool _guideLoadScheduled = false;
@@ -127,8 +141,32 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   }
   // The buffering the current controller's ExoPlayer was created with.
   BetterPlayerBufferingConfiguration? _controllerBuffering;
-  bool _reconnecting = false;
+  // The one planned reconnect. Whatever breaks the stream — an error event, a
+  // load that failed, a freeze — ends up here, so no failure goes unanswered
+  // and two of them never race.
+  Timer? _retryTimer;
   int _reconnectAttempts = 0;
+  // Newest load wins: a slower, older one must not touch the player.
+  int _loadId = 0;
+  DateTime _loadStarted = clock.now();
+  int _archiveRequest = 0;
+  // A source has been handed to the player and nothing has come out yet.
+  bool _loading = false;
+  // The stream broke and is being brought back; says so on screen.
+  bool _lost = false;
+  // It broke while paused or in the background: resuming has to reload it.
+  bool _streamDead = false;
+  // The format this channel is known to play in.
+  BetterPlayerVideoFormat? _playedFormat;
+  // While the stream is lost, a bare connection to its server every couple of
+  // seconds. The moment one succeeds after failing, the network is back.
+  Timer? _hostTimer;
+  bool _hostProbing = false;
+  bool? _hostUp;
+  // Where a film is, kept here because a failed player forgets it.
+  Duration _moviePos = Duration.zero;
+  bool _movieReady = false;
+  bool _movieEnded = false;
   // True only when the *user* paused. The watchdog must never fight a
   // deliberate pause, but it must still recover a stream that is stopped for
   // any other reason (failed load, fatal decoder error, dead socket).
@@ -137,18 +175,41 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // Bumped on every channel / live-archive switch. A reconnect that was already
   // in flight when the user zapped away must not overwrite the new stream.
   int _session = 0;
-  // How long playback may make no progress before the stream is rebuilt.
-  // Long enough to let ExoPlayer recover a normal rebuffer on a slow box,
-  // short enough that a frozen picture doesn't sit there.
-  static const _stallLimit = Duration(seconds: 12);
-  // Before the first frame. A cold start on a slow line — playlist, then a
-  // whole first segment — easily takes longer than 12 s, and restarting it at
-  // 12 s means it never gets to play at all. Hard failures don't wait for
-  // this: ExoPlayer reports them as errors, which reconnect on their own.
-  static const _startLimit = Duration(seconds: 25);
-  // How long a stream load may block the caller (zapping, reconnects). The
-  // load itself carries on past this; only the waiting stops.
-  static const _setupTimeout = Duration(seconds: 20);
+  // A frozen picture is given up on once it has stood still for [_freezeLimit]
+  // AND nothing has been downloaded for [_starveLimit]. By the time the picture
+  // freezes the buffer has run dry, so on a dead connection the second
+  // condition is long met and the reconnect comes within a couple of seconds.
+  // On a slow but living line data keeps trickling in and the stream is left
+  // alone, however long it takes.
+  static const _freezeLimit = Duration(seconds: 2);
+  static const _starveLimit = Duration(seconds: 5);
+  // Data is there but the picture stands (a hung decoder): a slow box may need
+  // a few seconds to get going, so wait a little longer.
+  static const _decoderLimit = Duration(seconds: 5);
+  // Before the first frame, without a single byte of video. Grows with every
+  // failed try (8, 12, 16, 24 s): a line so slow that the playlist alone takes
+  // ten seconds still gets there instead of being restarted for ever.
+  static const _startLimits = [
+    Duration(seconds: 8),
+    Duration(seconds: 12),
+    Duration(seconds: 16),
+    Duration(seconds: 24),
+  ];
+  // Pauses between tries after an error. ExoPlayer has already retried on its
+  // own for about three seconds by the time it reports one.
+  static const _retryDelays = [
+    Duration(milliseconds: 500),
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 3),
+  ];
+  // A channel that has been dead for minutes doesn't need a try every 3 s.
+  static const _idleRetryDelay = Duration(seconds: 10);
+  static const _idleAfterAttempts = 30;
+  static const _hostProbeEvery = Duration(seconds: 2);
+  static const _zapSettle = Duration(milliseconds: 350);
+  // A held-down channel key repeats 20 times a second; nobody can read that.
+  static const _zapRepeat = Duration(milliseconds: 150);
   int _autoBufferSec = 20;
   final List<DateTime> _rebufferTimes = [];
   final FocusNode _focusNode = FocusNode();
@@ -198,7 +259,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // Watchdog: restart a stream that stops advancing — a silent freeze, a
     // stream that never produced a first frame, or a player left dead after a
     // fatal error. Covers everything that raises no further error event.
-    _watchdog = Timer.periodic(const Duration(seconds: 2), (_) {
+    _watchdog = Timer.periodic(const Duration(milliseconds: 500), (_) {
       _trackArchive();
       _checkAlive();
     });
@@ -267,7 +328,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         : widget.settings.epgUrl.trim();
     if (url.isEmpty) return;
     try {
-      final guide = await fetchAllPrograms(url, cachedOnly: cachedOnly);
+      // Gentle: a full-speed download of the week guide (tens of MB) takes the
+      // bandwidth away from the very stream being watched.
+      final guide = await fetchAllPrograms(
+        url,
+        cachedOnly: cachedOnly,
+        gentle: true,
+      );
       final progs = epgProgramsFor(guide, _ch.name);
       final now = epgNow();
       EpgProgram? current;
@@ -282,10 +349,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   }
 
   // D-pad up/down zaps to the previous/next live channel (with wrap-around).
-  Future<void> _zap(int delta) async {
-    if (!_isLive || _playlist.length < 2 || _zapping) return;
-    _zapping = true;
+  // Always answers, even while a channel is still loading or hangs: that is
+  // exactly when the viewer wants to get away from it.
+  void _zap(int delta) {
+    if (!_isLive || _playlist.length < 2) return;
     _session++; // invalidate any reconnect still in flight for the old channel
+    _cancelRetry();
+    _clearLost();
+    _dataSource = null; // nothing of the old channel is worth recovering
+    _playedFormat = null;
+    _streamDead = false;
     _userPaused = false;
     _reconnectAttempts = 0;
     setState(() {
@@ -295,6 +368,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _currentProgram = null;
       _archiveStartEpoch = null;
       _archiveTrack = null;
+      _archiveResumeAt = null;
       _pausedAt = null;
       _pendingSeek = 0;
       _seekDebounce?.cancel();
@@ -309,17 +383,32 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _toast(_ch.name);
     _resetInactivityTimer();
     _loadLiveProgram();
-    try {
-      await _setup(_ch.url!, true);
-      // Reset any aspect-ratio override carried over from the previous channel.
-      final c = _controller;
-      if (c != null && mounted) {
-        c.setOverriddenFit(BoxFit.fill);
-        c.setOverriddenAspectRatio(MediaQuery.of(context).size.aspectRatio);
-      }
-    } catch (_) {}
+    // One press switches at once. When the key is pressed again and again, the
+    // channels in between are skipped instead of being loaded one by one.
+    final now = clock.now();
+    final last = _lastZap;
+    _lastZap = now;
+    _zapTimer?.cancel();
+    _zapTimer = null;
+    if (last != null && now.difference(last) < _zapSettle) {
+      _zapTimer = Timer(_zapSettle, _openZapped);
+    } else {
+      _openZapped();
+    }
+  }
+
+  Future<void> _openZapped() async {
+    _zapTimer = null;
+    final url = _ch.url;
+    if (!mounted || exiting || url == null) return;
+    await _setup(url, true);
+    // Reset any aspect-ratio override carried over from the previous channel.
+    final c = _controller;
+    if (c != null && mounted) {
+      c.setOverriddenFit(BoxFit.fill);
+      c.setOverriddenAspectRatio(MediaQuery.of(context).size.aspectRatio);
+    }
     _markActiveChannel();
-    _zapping = false;
   }
 
   // When the box sleeps / app is backgrounded, drop the stream; on wake,
@@ -328,13 +417,20 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      final c = _controller;
-      _wasPlayingBeforeBackground = !_isMovie && (c?.isPlaying() ?? false);
+      // Android reports "hidden" and then "paused" (and "hidden" once more on
+      // the way back). Only the first one sees what the viewer was doing.
+      if (_backgrounded) return;
+      // What the viewer wanted, not what the player managed: a stream that was
+      // just reconnecting has to come back after sleep as well.
+      _wasPlayingBeforeBackground = !_isMovie && !_userPaused;
+      if (_lost || _retryTimer != null) _streamDead = true;
+      _trackArchive();
       // Stop the watchdog from "recovering" a stream we parked on purpose.
       _backgrounded = true;
-      _trackArchive();
-      _pausedAt ??= DateTime.now();
-      c?.pause();
+      _cancelRetry();
+      _stopHostProbe();
+      _pausedAt ??= clock.now();
+      _controller?.pause();
     } else if (state == AppLifecycleState.resumed) {
       // Read before clearing _backgrounded: the time spent asleep must not
       // count as archive played.
@@ -342,7 +438,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
           ? _archiveNowSec()
           : null;
       _backgrounded = false;
-      _lastProgress = DateTime.now();
+      _restartStallClock();
       _resetInactivityTimer();
       if (_wasPlayingBeforeBackground && !exiting) {
         _wasPlayingBeforeBackground = false;
@@ -354,6 +450,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
           _pausedAt = null;
           _controller?.play();
         }
+      } else if (_isMovie && _streamDead && !_userPaused && !exiting) {
+        _reconnectNow();
       }
     }
   }
@@ -420,95 +518,225 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       // deliberate pause so the watchdog doesn't restart it behind the user.
       _userPaused = true;
       _trackArchive();
-      _pausedAt = DateTime.now();
+      _pausedAt = clock.now();
       _controller?.pause();
     }
   }
 
+  void _restartStallClock() {
+    _lastPos = null;
+    _lastAhead = null;
+    _lastEnd = null;
+    _lastProgress = clock.now();
+    _lastData = clock.now();
+  }
+
   void _checkAlive() {
-    if (exiting || _isMovie || _zapping || _archiveSeeking) return;
+    if (exiting || _archiveSeeking || _zapTimer != null) return;
     // Never fight a deliberate pause or a backgrounded app.
     if (_userPaused || _backgrounded) return;
     // Nothing has been set up yet — nothing to watch over.
     if (_dataSource == null) return;
-    final c = _controller;
-    final value = c?.videoPlayerController?.value;
-    final pos = value?.position ?? Duration.zero;
-    final bufferedEnd = (value == null || value.buffered.isEmpty)
+    final video = _controller?.videoPlayerController;
+    final value = video?.value;
+    if (video == null || value == null) return;
+    if (_isMovie) {
+      if (_movieEnded || (value.initialized && !value.isPlaying)) return;
+      if (_movieReady && !value.hasError && value.position > Duration.zero) {
+        _moviePos = value.position;
+      }
+    }
+    // The plugin polls the player only once it is playing. Ask during the start
+    // as well: it is what tells "slowly loading" from "nothing is coming".
+    if (!value.initialized && !value.hasError) {
+      unawaited(video.position.then<void>((_) {}, onError: (_) {}));
+    }
+    final now = clock.now();
+    final pos = value.position;
+    final end = value.buffered.isEmpty
         ? Duration.zero
         : value.buffered.last.end;
     // Data loaded ahead of the picture. Both ends move together when the
     // window slides, so only real downloading changes this.
-    final ahead = bufferedEnd - pos;
+    final ahead = end - pos;
     final prevPos = _lastPos;
     final prevAhead = _lastAhead;
+    final prevEnd = _lastEnd;
     _lastPos = pos;
     _lastAhead = ahead;
+    _lastEnd = end;
+    if ((prevAhead != null && ahead > prevAhead) ||
+        (prevEnd != null && end > prevEnd)) {
+      _lastData = now;
+    }
     // Live and archive positions are relative to the playlist window, which
     // jumps back a segment each time the server drops one. So only forward
     // movement counts — otherwise a frozen stream whose window keeps sliding
     // passes for a playing one and is never recovered.
-    if (c != null && prevPos != null && pos > prevPos) {
-      _lastProgress = DateTime.now();
+    if (prevPos != null && pos > prevPos) {
+      _lastProgress = now;
       // Real playback — only this resets the backoff. (The `play` event can't:
       // it fires the moment play() is called, before anything has loaded, so
       // every failed reconnect used to reset it and the backoff never grew.)
       _reconnectAttempts = 0;
+      _archiveResumeAt = null;
+      _cancelRetry();
+      _clearLost();
       if (!_progressSinceSetup) {
         _progressSinceSetup = true;
+        _playedFormat = _dataSource?.videoFormat;
         _onFirstProgress();
       }
       return;
     }
+    if (_retryTimer != null) return; // already being dealt with
     // Picture frozen but data still arriving: a rebuffer on a slow line.
     // ExoPlayer resumes by itself once enough is in; rebuilding the stream now
     // would throw away everything downloaded so far and start from zero —
     // on a weak connection that turns one pause into an endless loop.
-    if (c != null && prevAhead != null && ahead > prevAhead) {
-      _lastProgress = DateTime.now();
-      return;
-    }
-    // No progress. Note this deliberately does NOT require isPlaying(): a
-    // player that died on a fatal error, or one whose data source failed to
-    // load at all, reports "not playing" and would otherwise stay dead
-    // forever with no further error event to react to.
     //
-    // The limit stretches after repeated failed recoveries (12s, 24s, 36s,
-    // 48s) so a stream that is simply gone isn't rebuilt every 12 seconds all
-    // night. Actual playback (the position moving again) resets it.
-    final base = _progressSinceSetup ? _stallLimit : _startLimit;
-    final limit = base * (1 + _reconnectAttempts.clamp(0, 3));
-    if (DateTime.now().difference(_lastProgress) > limit) {
-      _lastProgress = DateTime.now();
-      _reconnectAttempts++;
-      _reconnectNow();
+    // Note this deliberately does NOT require isPlaying(): a player that died
+    // on a fatal error, or one whose data source failed to load at all, reports
+    // "not playing" and would otherwise stay dead forever.
+    final frozen = now.difference(_lastProgress);
+    final starved = now.difference(_lastData);
+    final bool dead;
+    if (!_progressSinceSetup) {
+      final limit = _startLimits[
+          _reconnectAttempts.clamp(0, _startLimits.length - 1)];
+      dead = frozen >= limit && starved >= limit;
+    } else {
+      final limit = ahead > const Duration(seconds: 3)
+          ? _decoderLimit
+          : _freezeLimit;
+      dead = frozen >= limit && starved >= _starveLimit;
     }
+    if (dead) _reconnectNow();
   }
 
-  // Guarded immediate reconnect (used by the freeze watchdog).
-  Future<void> _reconnectNow() async {
-    if (_reconnecting) return;
-    _reconnecting = true;
-    try {
-      await _reconnect();
-    } finally {
-      _reconnecting = false;
+  void _cancelRetry() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  void _clearLost() {
+    _stopHostProbe();
+    if (!_lost) return;
+    _lost = false;
+    if (mounted) setState(() {});
+  }
+
+  // Plans the next try after an error or a failed load.
+  void _scheduleReconnect() {
+    if (!mounted || exiting || _dataSource == null) return;
+    if (_userPaused || _backgrounded) {
+      // Not behind the viewer's back: it is reloaded when they come back.
+      _streamDead = true;
+      _clearLost();
+      return;
     }
+    if (_retryTimer != null) return;
+    _markLost();
+    final wait = _reconnectAttempts >= _idleAfterAttempts
+        ? _idleRetryDelay
+        : _retryDelays[_reconnectAttempts.clamp(0, _retryDelays.length - 1)];
+    _reconnectAttempts++;
+    _retryTimer = Timer(wait, () {
+      _retryTimer = null;
+      _reconnect();
+    });
+  }
+
+  // Reconnects without waiting: the picture froze, or the network is back.
+  void _reconnectNow() {
+    _cancelRetry();
+    _markLost();
+    _reconnectAttempts++;
+    _reconnect();
   }
 
   Future<void> _reconnect() async {
     final ds = _dataSource;
-    if (exiting || ds == null) return;
+    if (!mounted || exiting || ds == null) return;
+    if (_userPaused || _backgrounded) {
+      _streamDead = true;
+      _clearLost();
+      return;
+    }
+    // A new start with a start's patience: in the archive a short request comes
+    // first, and the watchdog must not cut in while it is under way.
+    _restartStallClock();
+    _progressSinceSetup = false;
     try {
       // In archive, resume from the moment that froze (not the programme
       // start, and not wherever the stale window would put it).
       if (_archiveMode && _archiveStartEpoch != null) {
-        await _startArchive(_archiveNowSec(), userAction: false);
+        final at = _archiveResumeAt ??= _archiveNowSec();
+        await _startArchive(at, userAction: false);
         return;
       }
       // Rebuild via _setup so the (possibly grown) auto-buffer applies.
       await _setup(ds.url, ds.liveStream ?? false);
-    } catch (_) {}
+    } catch (_) {
+      _scheduleReconnect();
+    }
+  }
+
+  void _markLost() {
+    if (!_lost && mounted) setState(() => _lost = true);
+    if (_hostTimer != null) return;
+    _hostUp = null;
+    _hostTimer = Timer.periodic(_hostProbeEvery, (_) => _probeHost());
+    _probeHost();
+  }
+
+  void _stopHostProbe() {
+    _hostTimer?.cancel();
+    _hostTimer = null;
+    _hostUp = null;
+  }
+
+  // Can the stream's server be reached at all? Costs one TCP handshake. Only
+  // the change from "no" to "yes" matters — that is the network coming back,
+  // and waiting out a retry pause or a hung request then is time wasted. A
+  // server that answers but has no stream is left to the ordinary retries.
+  Future<void> _probeHost() async {
+    final uri = Uri.tryParse(_dataSource?.url ?? '');
+    if (_hostProbing || uri == null || uri.host.isEmpty || uri.port == 0) {
+      return;
+    }
+    _hostProbing = true;
+    var up = false;
+    try {
+      final connecting = Socket.connect(
+        uri.host,
+        uri.port,
+        timeout: _hostProbeEvery,
+      );
+      // A dead DNS server can hold the lookup far beyond the connect timeout.
+      final socket = await connecting.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {
+          connecting.then((s) => s.destroy(), onError: (_) {});
+          throw TimeoutException(null);
+        },
+      );
+      socket.destroy();
+      up = true;
+    } catch (_) {
+    } finally {
+      _hostProbing = false;
+    }
+    if (!mounted || exiting || _hostTimer == null) return;
+    final back = up && _hostUp == false;
+    _hostUp = up;
+    if (!back || !_lost) return;
+    _reconnectAttempts = 0; // a fresh start: quick tries again
+    // A load that began a moment ago already goes over the living network.
+    final fresh =
+        _retryTimer == null &&
+        clock.now().difference(_loadStarted) < const Duration(seconds: 1);
+    if (!fresh) _reconnectNow();
   }
 
   Future<void> _init() async {
@@ -528,20 +756,41 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       );
       return;
     }
-    await _setup(_ch.url!, _isLive);
-    if (_ch.mediaType == MediaType.movie) {
-      final secs = await Sql.getPosition(_ch.id!);
-      if (secs != null && secs > 0) {
-        await _controller?.seekTo(Duration(seconds: secs));
-      }
+    if (_isMovie) {
+      try {
+        final secs = await Sql.getPosition(_ch.id!);
+        if (secs != null && secs > 0) _moviePos = Duration(seconds: secs);
+      } catch (_) {}
+      if (!mounted || exiting) return;
     }
+    await _setup(_ch.url!, _isLive);
   }
 
+  // The plugin guesses the format from the text after the first dot of the file
+  // name: an address without one crashes it, "my.channel.m3u8" is taken for a
+  // plain file. Null = nothing in the address tells.
+  static BetterPlayerVideoFormat? _formatOf(String url) {
+    final name = (Uri.tryParse(url)?.path ?? url).toLowerCase();
+    if (name.endsWith('.m3u8')) return BetterPlayerVideoFormat.hls;
+    if (name.endsWith('.mpd')) return BetterPlayerVideoFormat.dash;
+    if (name.endsWith('.ism') || name.endsWith('/manifest')) {
+      return BetterPlayerVideoFormat.ss;
+    }
+    if (RegExp(r'\.(ts|mp4|mkv|avi|mov|webm|flv|m4v|mp3|aac)$').hasMatch(name)) {
+      return BetterPlayerVideoFormat.other;
+    }
+    return null;
+  }
+
+  // Hands [url] to the player. Returns as soon as that is done; for a film,
+  // once it is loaded and at the right place. Failures are retried from here.
   Future<void> _setup(String url, bool live) async {
-    final session = _session;
+    final load = ++_loadId;
+    _dataSource = null; // an error of the old stream no longer matters
+    _cancelRetry();
     final hdr = await _channelHeaders();
     // The user may have zapped away while the headers were being read.
-    if (!mounted || exiting || session != _session) return;
+    if (!mounted || exiting || load != _loadId) return;
     final buffering = _bufferingConfig();
     final ds = BetterPlayerDataSource(
       BetterPlayerDataSourceType.network,
@@ -549,6 +798,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       liveStream: live,
       headers: hdr.isNotEmpty ? hdr : null,
       bufferingConfiguration: buffering,
+      // Unknown: a plain stream first, HLS on the next try, and so on.
+      videoFormat:
+          _formatOf(url) ??
+          _playedFormat ??
+          (_reconnectAttempts.isOdd
+              ? BetterPlayerVideoFormat.hls
+              : BetterPlayerVideoFormat.other),
     );
     _dataSource = ds;
     var controller = _controller;
@@ -568,7 +824,6 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         (_) => old.dispose(forceDispose: true),
       );
     }
-    final isNew = controller == null;
     if (controller == null) {
       controller = BetterPlayerController(
         BetterPlayerConfiguration(
@@ -586,35 +841,44 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     }
     // Each attempt restarts the stall clock, so "never produced a first frame"
     // counts as a stall and the watchdog retries it.
-    _lastPos = null;
-    _lastAhead = null;
+    _restartStallClock();
+    _loadStarted = clock.now();
     _progressSinceSetup = false;
-    _lastProgress = DateTime.now();
-    try {
-      final loading = controller.setupDataSource(ds);
-      // Movies wait it out: nothing zaps or watches over them, and _init seeks
-      // to the saved position right after, which needs a loaded source.
-      await (_isMovie ? loading : loading.timeout(_setupTimeout));
-    } on TimeoutException {
-      // Still loading on a slow line. Keep the player — it may yet start, and
-      // the watchdog takes over if it doesn't. Waiting here instead left
-      // zapping (and the watchdog, which stands aside during a zap) locked out
-      // for as long as the load hung — for good, if a newer load superseded it.
-    } catch (_) {
-      // Load failed outright (DNS down right after a reboot, dead host, …).
-      // Leave it to the watchdog: it retries on the same schedule as a freeze,
-      // instead of hot-looping here.
-      if (isNew) controller.dispose(forceDispose: true);
-      return;
-    }
-    if (!mounted || exiting || session != _session) {
-      if (isNew) controller.dispose(forceDispose: true);
-      return;
-    }
+    _streamDead = false;
+    _movieReady = false;
+    _movieEnded = false;
+    final loading = controller.setupDataSource(ds);
+    // Owned from the first moment: whatever happens next — a zap, Back, a
+    // reconnect — works on this player instead of leaving it to load unseen.
     setState(() {
       _controller = controller;
       _controllerBuffering = buffering;
+      _loading = true;
     });
+    final done = _finishLoad(controller, loading, load);
+    // A film waits: _init and a reconnect have to put it back in its place.
+    // A channel doesn't, the watchdog looks after it.
+    if (_isMovie) {
+      await done;
+    } else {
+      unawaited(done);
+    }
+  }
+
+  Future<void> _finishLoad(
+    BetterPlayerController controller,
+    Future<void> loading,
+    int load,
+  ) async {
+    try {
+      await loading;
+      if (!mounted || exiting || load != _loadId || !_isMovie) return;
+      if (_moviePos > Duration.zero) await controller.seekTo(_moviePos);
+      if (load == _loadId) _movieReady = true;
+    } catch (_) {
+      // Load failed outright (DNS down right after a reboot, dead host, …).
+      if (mounted && !exiting && load == _loadId) _scheduleReconnect();
+    }
   }
 
   static bool _sameBuffering(
@@ -690,7 +954,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       case BetterPlayerEventType.play:
         // Fires when play() is called, not when frames move — so it restarts
         // the stall clock but leaves the backoff alone (see [_checkAlive]).
-        _lastProgress = DateTime.now();
+        _lastProgress = clock.now();
+        _movieEnded = false;
         if (mounted) setState(() => _isPlaying = true);
         break;
       case BetterPlayerEventType.pause:
@@ -704,15 +969,24 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         if (mounted) setState(() => _buffering = false);
         break;
       case BetterPlayerEventType.exception:
+        _movieReady = false;
         if (mounted) setState(() => _buffering = false);
-        _onDisconnect();
+        _scheduleReconnect();
         break;
       case BetterPlayerEventType.finished:
-        if (!_archiveMode) _onDisconnect();
+        if (_isMovie) {
+          _movieEnded = true;
+        } else if (!_archiveMode) {
+          _scheduleReconnect();
+        }
         break;
       // Tracks are reported only after the stream is prepared; rebuild so the
       // audio-track button (shown for streams with a choice) appears then.
       case BetterPlayerEventType.initialized:
+        _loading = false;
+        _clearLost();
+        if (mounted) setState(() {});
+        break;
       case BetterPlayerEventType.changedTrack:
         if (mounted) setState(() {});
         break;
@@ -727,7 +1001,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // A load, a zap or an archive jump buffers too. Only a stall in the middle
     // of playback says the connection can't keep up.
     if (!_progressSinceSetup) return;
-    final now = DateTime.now();
+    final now = clock.now();
     _rebufferTimes.add(now);
     _rebufferTimes.removeWhere(
       (t) => now.difference(t) > const Duration(minutes: 2),
@@ -735,24 +1009,6 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (_rebufferTimes.length >= 3 && _autoBufferSec < 90) {
       _autoBufferSec = (_autoBufferSec + 15).clamp(20, 90);
       _rebufferTimes.clear();
-    }
-  }
-
-  // Reconnect live/archive streams on error or hard drop (not movies), with a
-  // backoff so a permanently-dead stream doesn't churn every second.
-  Future<void> _onDisconnect() async {
-    if (!mounted || exiting || _isMovie || _dataSource == null || _reconnecting) {
-      return;
-    }
-    _reconnecting = true;
-    try {
-      final delaySec = (1 << _reconnectAttempts.clamp(0, 4)).clamp(1, 16);
-      _reconnectAttempts++;
-      await Future.delayed(Duration(seconds: delaySec));
-      if (!mounted || exiting) return;
-      await _reconnect();
-    } finally {
-      _reconnecting = false;
     }
   }
 
@@ -809,10 +1065,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (_dataSource?.url != _archiveUrl) return;
     final v = _controller?.videoPlayerController?.value;
     if (v == null || !v.initialized) return;
+    // Loaded but not asked for its position yet: this zero is no position, and
+    // taken for one it would put the whole archive clock off.
+    if (v.position == Duration.zero) return;
     final firstLook = track.measuredLead == null;
     track.sample(
       v.position,
-      DateTime.now(),
+      clock.now(),
       running: !_userPaused && !_backgrounded && !_buffering,
     );
     // Where this stream started inside its window: the next request aims
@@ -829,6 +1088,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   // The archive moment on screen, in archive time (seconds).
   int _archiveNowSec() {
+    final held = _archiveResumeAt;
+    if (held != null) return held;
     _trackArchive();
     return _archiveStartEpoch! +
         (_archiveTrack?.played ?? _archiveLead).inSeconds;
@@ -841,7 +1102,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   ).add(_archiveClockLead);
 
   Future<Map<String, String>> _channelHeaders() async {
-    final headers = await Sql.getChannelHeaders(_ch.id!);
+    final ChannelHttpHeaders? headers;
+    try {
+      headers = await Sql.getChannelHeaders(_ch.id!);
+    } catch (_) {
+      return const {}; // better to try without them than not to play at all
+    }
     return <String, String>{
       if (headers?.referrer != null) "Referer": headers!.referrer!,
       if (headers?.httpOrigin != null) "Origin": headers!.httpOrigin!,
@@ -890,11 +1156,17 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (userAction) {
       _session++;
       _reconnectAttempts = 0;
+      // The stream being left needs no more looking after.
+      _cancelRetry();
+      _dataSource = null;
+      _archiveResumeAt = null;
     }
     final session = _session;
+    final request = ++_archiveRequest;
     final url = utc > now - _archiveMinLagSec ? null : _timeshiftUrl(utc);
     final probe = url == null ? null : await _probeArchive(url, utc);
     if (!mounted || exiting || session != _session) return;
+    if (request != _archiveRequest) return; // a newer one took over
     if (url == null || (probe != null && probe.empty)) {
       if (userAction) _toast(S.of(context).live);
       await _playLive();
@@ -968,11 +1240,14 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   Future<void> _playLive() async {
     _session++;
     _userPaused = false;
-    _reconnectAttempts = 0;
+    // Kept while a broken stream is being brought back, so that the pauses
+    // between tries still grow.
+    if (!_lost) _reconnectAttempts = 0;
     _archiveMode = false;
     _currentProgram = null;
     _archiveStartEpoch = null;
     _archiveTrack = null;
+    _archiveResumeAt = null;
     _pausedAt = null;
     await _setup(_ch.url!, true);
   }
@@ -1067,10 +1342,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _ControlAction(_isPlaying ? Icons.pause : Icons.play_arrow, _togglePlay),
     _ControlAction(Icons.forward_5, () => _seekRelative(5)),
     _ControlAction(Icons.forward_30, () => _seekRelative(30)),
-    _ControlAction(
-      _isFav ? Icons.favorite : Icons.favorite_border,
-      _toggleFavorite,
-    ),
+    if (_ch.sourceId != Channel.portalSource)
+      _ControlAction(
+        _isFav ? Icons.favorite : Icons.favorite_border,
+        _toggleFavorite,
+      ),
     // Audio-track picker: only when the stream actually offers a choice. Most
     // live channels carry a single rendition and ExoPlayer reports no ASMS
     // tracks at all, so the button used to open nothing — a dead icon that read
@@ -1139,9 +1415,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   void _toast(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(milliseconds: 900)),
-    );
+    // Replaces the previous one: queued up, the names of channels skipped long
+    // ago would keep coming for seconds.
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          duration: const Duration(milliseconds: 900),
+        ),
+      );
   }
 
   void _togglePlay() {
@@ -1150,7 +1433,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (c.isPlaying() ?? false) {
       _userPaused = true; // deliberate pause — the watchdog must leave it alone
       _trackArchive();
-      _pausedAt = DateTime.now();
+      _pausedAt = clock.now();
       c.pause();
     } else {
       // The archive window kept sliding during the pause; after more than a
@@ -1160,13 +1443,18 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       if (_archiveMode &&
           _archiveStartEpoch != null &&
           pausedAt != null &&
-          DateTime.now().difference(pausedAt) > _archiveReanchorAfterPause) {
+          (_streamDead ||
+              clock.now().difference(pausedAt) > _archiveReanchorAfterPause)) {
         _startArchive(_archiveNowSec()); // read while still counted as paused
         return;
       }
       _userPaused = false;
       _pausedAt = null;
-      _lastProgress = DateTime.now();
+      if (_streamDead) {
+        _reconnectNow(); // the connection was lost during the pause
+        return;
+      }
+      _restartStallClock();
       c.play();
     }
   }
@@ -1196,6 +1484,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (target < Duration.zero) target = Duration.zero;
     final dur = _duration;
     if (dur > Duration.zero && target > dur) target = dur;
+    _restartStallClock();
+    _movieEnded = false;
+    if (_isMovie) _moviePos = target;
     c.seekTo(target);
   }
 
@@ -1276,6 +1567,12 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
             k == LogicalKeyboardKey.arrowDown ||
             k == LogicalKeyboardKey.channelUp ||
             k == LogicalKeyboardKey.channelDown)) {
+      final last = _lastZap;
+      if (event is KeyRepeatEvent &&
+          last != null &&
+          clock.now().difference(last) < _zapRepeat) {
+        return KeyEventResult.handled;
+      }
       final up =
           k == LogicalKeyboardKey.arrowUp || k == LogicalKeyboardKey.channelUp;
       _zap(up ? -1 : 1);
@@ -1348,9 +1645,27 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
               children: [
                 Container(color: Colors.black),
                 if (_controller != null) BetterPlayer(controller: _controller!),
-                if (_controller == null || _buffering)
-                  const Center(
-                    child: CircularProgressIndicator(color: Colors.white),
+                if (_controller == null || _buffering || _loading || _lost)
+                  Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircularProgressIndicator(color: Colors.white),
+                        if (_lost) ...[
+                          const SizedBox(height: 16),
+                          Text(
+                            S.of(context).reconnecting,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              shadows: [
+                                Shadow(color: Colors.black, blurRadius: 6),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 _buildOverlay(context),
               ],
@@ -1730,13 +2045,14 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     // lands in the menu next time (Resume playback only continues a stream that
     // was interrupted by power-off, not one the user deliberately closed).
     Sql.setSetting('activeChannelId', null);
-    final c = _controller;
-    if (_ch.mediaType == MediaType.movie &&
-        c?.videoPlayerController != null) {
-      Sql.setPosition(
-        _ch.id!,
-        c!.videoPlayerController!.value.position.inSeconds,
-      );
+    if (_isMovie) {
+      // A player that failed, or hasn't loaded yet, reports zero: keep the
+      // place known from before.
+      final pos = _movieReady && _position > Duration.zero
+          ? _position
+          : _moviePos;
+      // Watched to the end: next time it starts from the beginning.
+      Sql.setPosition(_ch.id!, _movieEnded ? 0 : pos.inSeconds);
     }
     Navigator.of(context).pop();
     SystemChrome.setPreferredOrientations([
@@ -1758,7 +2074,11 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _watchdog?.cancel();
     _inactivityTimer?.cancel();
     _seekDebounce?.cancel();
+    _zapTimer?.cancel();
+    _cancelRetry();
+    _stopHostProbe();
     _focusNode.dispose();
+    _controller?.removeEventsListener(_onEvent); // dispose() pauses it first
     _controller?.dispose(forceDispose: true);
     super.dispose();
   }

@@ -1,0 +1,271 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:better_player_plus/better_player_plus.dart';
+// ignore_for_file: implementation_imports, invalid_use_of_visible_for_testing_member
+import 'package:better_player_plus/src/video_player/video_player_platform_interface.dart';
+import 'package:clock/clock.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+/// What the line to the provider is doing.
+enum Net {
+  /// Segments arrive.
+  up,
+
+  /// They do, but barely: six seconds to the first byte, then a fifth of a
+  /// second of video for every second of waiting.
+  slow,
+
+  /// Connections are refused or DNS fails: ExoPlayer runs out of its own
+  /// retries in about 3 s and reports a fatal error.
+  refused,
+
+  /// Packets vanish. Nothing arrives and ExoPlayer needs ~35 s to give up.
+  blackhole,
+}
+
+class FakePlayer {
+  FakePlayer(this.id, this.buffering);
+  final int id;
+  final BetterPlayerBufferingConfiguration? buffering;
+  // onCancel: otherwise cancelling waits on a future outside the test's clock.
+  final events = StreamController<VideoEvent>(onCancel: () async {});
+  String? url;
+  VideoFormat? format;
+  bool playWhenReady = false;
+  bool ready = false;
+  bool failed = false;
+  bool disposed = false;
+  Duration position = Duration.zero;
+  Duration buffered = Duration.zero;
+  DateTime? waitingSince;
+
+  /// The connection this load runs over is dead: nothing more will arrive on
+  /// it, even though a new one would work.
+  bool hung = false;
+
+  /// A request sent into a black hole is only given up on 8 s later (the
+  /// connect/read timeout), even if the line has come back meanwhile.
+  DateTime? lostRequestUntil;
+}
+
+/// ExoPlayer as better_player_plus 1.2.1 presents it, reduced to what the
+/// player reacts to: loading, playing, starving, failing, recovering.
+class FakeExo extends VideoPlayerPlatform {
+  static const step = Duration(milliseconds: 500);
+  Timer? _tick;
+
+  /// The plugin keeps the first platform instance it sees for good, so one
+  /// fake serves the whole test file and is wiped between tests.
+  void reset() {
+    net = Net.up;
+    players.clear();
+    loads.clear();
+  }
+
+  /// Call inside the test body: the timer has to live on the test's clock.
+  void start() => _tick = Timer.periodic(step, (_) => _step());
+
+  Net net = Net.up;
+
+  /// Media held ahead of the picture when all is well.
+  Duration cushion = const Duration(seconds: 10);
+  int _nextId = 1;
+  final players = <int, FakePlayer>{};
+  final loads = <({DateTime at, String url})>[];
+
+  Iterable<FakePlayer> get alive => players.values.where((p) => !p.disposed);
+  FakePlayer get current => alive.last;
+  bool get playing =>
+      alive.any((p) => p.ready && p.playWhenReady && p.buffered > p.position);
+
+  void stop() => _tick?.cancel();
+
+  void _step() {
+    for (final p in alive.toList()) {
+      if (p.url == null || p.failed) continue;
+      if (net == Net.slow && !p.ready) {
+        p.waitingSince ??= clock.now();
+        if (clock.now().difference(p.waitingSince!).inSeconds < 6) continue;
+        p.buffered += const Duration(milliseconds: 100);
+        if (p.buffered < const Duration(milliseconds: 2500)) continue;
+      }
+      if (net == Net.blackhole) {
+        p.lostRequestUntil = clock.now().add(const Duration(seconds: 8));
+      }
+      final waitsForTimeout =
+          p.lostRequestUntil != null &&
+          clock.now().isBefore(p.lostRequestUntil!);
+      final up =
+          net != Net.refused &&
+          net != Net.blackhole &&
+          !p.hung &&
+          !waitsForTimeout &&
+          !p.url!.contains('dead');
+      if (up) {
+        p.waitingSince = null;
+        if (!p.ready) {
+          p.ready = true;
+          // The archive starts three segments into its playlist window.
+          if (p.url!.contains('utc=')) p.position = const Duration(seconds: 30);
+          p.buffered = p.position + cushion;
+          p.events.add(VideoEvent(
+            eventType: VideoEventType.initialized,
+            key: null,
+            duration: const Duration(seconds: 60),
+            size: const Size(1280, 720),
+          ));
+          p.events.add(VideoEvent(eventType: VideoEventType.bufferingEnd, key: null));
+        }
+        if (p.playWhenReady) p.position += step;
+        p.buffered = p.position + cushion;
+      } else {
+        if (p.ready && p.playWhenReady && p.position < p.buffered) {
+          p.position += step; // eats what was buffered
+          continue;
+        }
+        if (p.waitingSince == null) {
+          p.waitingSince = clock.now();
+          p.events.add(VideoEvent(eventType: VideoEventType.bufferingStart, key: null));
+        }
+        final gaveUp = net == Net.blackhole || p.hung || waitsForTimeout
+            ? const Duration(seconds: 35)
+            : const Duration(seconds: 3);
+        if (clock.now().difference(p.waitingSince!) >= gaveUp) {
+          p.failed = true;
+          p.ready = false;
+          p.events.addError(PlatformException(
+            code: 'VideoError',
+            message: 'Video player had error ExoPlaybackException: Source error',
+          ));
+        }
+      }
+    }
+  }
+
+  @override
+  bool get isMock => true;
+  @override
+  Future<void> init() async {}
+  @override
+  Future<int?> create({
+    BetterPlayerBufferingConfiguration? bufferingConfiguration,
+  }) async {
+    final id = _nextId++;
+    players[id] = FakePlayer(id, bufferingConfiguration);
+    return id;
+  }
+
+  @override
+  Future<void> dispose(int? textureId) async {
+    players[textureId]?.disposed = true;
+  }
+
+  @override
+  Stream<VideoEvent> videoEventsFor(int? textureId) =>
+      players[textureId]!.events.stream;
+
+  @override
+  Future<void> setDataSource(int? textureId, DataSource dataSource) async {
+    loads.add((at: clock.now(), url: dataSource.uri!));
+    final p = players[textureId]!;
+    p
+      ..url = dataSource.uri
+      ..format = dataSource.formatHint
+      ..ready = false
+      ..failed = false
+      ..hung = false
+      ..lostRequestUntil = null
+      ..waitingSince = null
+      ..position = Duration.zero
+      ..buffered = Duration.zero;
+  }
+
+  @override
+  Future<void> play(int? textureId) async =>
+      players[textureId]?.playWhenReady = true;
+  @override
+  Future<void> pause(int? textureId) async =>
+      players[textureId]?.playWhenReady = false;
+  @override
+  Future<void> seekTo(int? textureId, Duration? position) async =>
+      players[textureId]?.position = position!;
+  @override
+  Future<Duration> getPosition(int? textureId) async {
+    final p = players[textureId]!;
+    p.events.add(VideoEvent(
+      eventType: VideoEventType.bufferingUpdate,
+      key: null,
+      buffered: [DurationRange(Duration.zero, p.buffered)],
+    ));
+    return p.position;
+  }
+
+  @override
+  Future<DateTime?> getAbsolutePosition(int? textureId) async => null;
+  @override
+  Future<void> setLooping(int? textureId, bool looping) async {}
+  @override
+  Future<void> setVolume(int? textureId, double volume) async {}
+  @override
+  Future<void> setSpeed(int? textureId, double speed) async {}
+  @override
+  Future<void> setAspectRatio(int? textureId, String aspectRatio) async {}
+  @override
+  Future<void> setTrackParameters(int? t, int? w, int? h, int? b) async {}
+  @override
+  Future<void> setAudioTrack(int? textureId, String? name, int? index) async {}
+  @override
+  Future<void> setMixWithOthers(int? textureId, bool mixWithOthers) async {}
+  @override
+  Widget buildView(int? textureId) => const SizedBox.expand();
+}
+
+/// Side requests (the plugin's own playlist prefetch, the archive probe) find
+/// no network, so tests exercise the player alone and never leave the machine.
+class NoHttp extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => _NoHttpClient();
+}
+
+class _NoHttpClient implements HttpClient {
+  Future<HttpClientRequest> _refuse() async =>
+      throw const SocketException('no network in tests');
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => _refuse();
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) => _refuse();
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+/// Bare connections to the stream's server succeed or fail with the line.
+final class FakeLine extends IOOverrides {
+  FakeLine(this.exo);
+  final FakeExo exo;
+
+  @override
+  Future<Socket> socketConnect(
+    dynamic host,
+    int port, {
+    dynamic sourceAddress,
+    int sourcePort = 0,
+    Duration? timeout,
+  }) async {
+    if (exo.net == Net.blackhole) {
+      await Future<void>.delayed(timeout ?? const Duration(seconds: 60));
+    }
+    if (exo.net == Net.refused || exo.net == Net.blackhole) {
+      throw const SocketException('no route');
+    }
+    return _FakeSocket();
+  }
+}
+
+class _FakeSocket implements Socket {
+  @override
+  void destroy() {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
