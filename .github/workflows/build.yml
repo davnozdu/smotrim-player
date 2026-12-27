@@ -50,8 +50,15 @@ jobs:
 
       # Universal APK: single file with all ABIs (used for auto-update and
       # for reuse in other projects).
+      #
+      # Flutter gives the split APKs a versionCode of 1000/2000 + the build
+      # number, so the universal one (plain build number) counted as OLDER and
+      # Android refused it on every box that had a split APK installed: the
+      # update was offered, downloaded and never applied. +5000 keeps it above.
       - name: Build universal APK
-        run: flutter build apk --release
+        run: |
+          build=$(sed -nE 's/^version: .*\+([0-9]+) *$/\1/p' pubspec.yaml)
+          flutter build apk --release --build-number=$((build + 5000))
 
       - name: Stage universal APK
         run: cp build/app/outputs/flutter-apk/app-release.apk out/
@@ -66,8 +73,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }} — исправлены ошибки
+          name: ${{ github.ref_name }} — бета-версия
           files: out/*.apk
           # Client-facing notes: plain wording, no internals.
           body: |
-            Исправлены ошибки.
+            Бета-версия.
+
+            • Завис канал или пропал интернет — картинка возвращается сама за несколько секунд.
+            • Каналы переключаются сразу, даже если текущий не загружается.
+            • После сна приставки канал включается без долгого ожидания.
+            • При слабом интернете телепрограмма больше не отбирает скорость у видео.
+            • Новый раздел «Медиатека»: фильмы и сериалы вашего провайдера. Нужен ключ, его выдаёт провайдер.
