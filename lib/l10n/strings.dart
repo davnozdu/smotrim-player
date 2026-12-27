@@ -302,6 +302,68 @@ class S {
       _t('Commission: 100 Kč', 'Комиссия: 100 Kč', 'Комісія: 100 Kč');
   String get becomeSubscriber =>
       _t('Become a subscriber', 'Стать абонентом', 'Стати абонентом');
+  // Our service, offered to those who watch other playlists. Only what is true
+  // for every subscriber.
+  String get offerTitle => _t(
+    'Smotrim.cz — TV in your own language',
+    'Smotrim.cz — интернет-ТВ на родном языке',
+    'Smotrim.cz — інтернет-ТБ рідною мовою',
+  );
+  String get offerLibraryTitle => _t(
+    'The film library comes with a Smotrim.cz subscription',
+    'Медиатека доступна по подписке Smotrim.cz',
+    'Медіатека доступна за підпискою Smotrim.cz',
+  );
+  String get offerChannels => _t(
+    'More than 4000 channels in Russian, Ukrainian and other languages',
+    'Больше 4000 каналов на русском, украинском и других языках',
+    'Понад 4000 каналів українською, російською та іншими мовами',
+  );
+  String get offerLibrary => _t(
+    'Films and series in the library',
+    'Фильмы и сериалы в медиатеке',
+    'Фільми та серіали в медіатеці',
+  );
+  String get offerArchive => _t(
+    'Missed a programme? Many channels keep an archive',
+    'Пропустили передачу? У многих каналов есть архив',
+    'Пропустили передачу? Багато каналів мають архів',
+  );
+  String get offerQuality => _t(
+    'HD, and up to 4K where the channel has it',
+    'HD, а где канал поддерживает — до 4K',
+    'HD, а де канал підтримує — до 4K',
+  );
+  String get offerNoAds => _t(
+    'No advertising in the player',
+    'Плеер без рекламы',
+    'Плеєр без реклами',
+  );
+  String get offerSupport => _t(
+    'Support in Russian and Ukrainian',
+    'Поддержка на русском и украинском',
+    'Підтримка українською та російською',
+  );
+  String get offerWhere => _t(
+    'Subscribe on our website',
+    'Оформите подписку на сайте',
+    'Оформіть підписку на сайті',
+  );
+  String get offerLater => _t(
+    "I'll subscribe, remind me in 3 days",
+    'Я куплю, напомни через 3 дня',
+    'Я куплю, нагадай через 3 дні',
+  );
+  String get offerPutOff => _t(
+    'Fine, see you in 3 days',
+    'Хорошо, напомним через 3 дня',
+    'Добре, нагадаємо через 3 дні',
+  );
+  String get offerLogin => _t(
+    'I have an ID and PIN',
+    'У меня есть ID и PIN',
+    'У мене є ID та PIN',
+  );
   String get becomeNote => _t(
     "The price includes subscription activation and a one-year membership. "
         "Next year's renewal is 1000 CZK. After activation you will receive "

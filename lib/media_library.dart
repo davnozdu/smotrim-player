@@ -11,12 +11,14 @@ import 'package:open_tv/backend/media_recent.dart';
 import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
+import 'package:open_tv/backend/subscriber.dart';
 import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/film_bar.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/id_data.dart';
 import 'package:open_tv/models/media_type.dart';
 import 'package:open_tv/models/settings.dart';
+import 'package:open_tv/offer.dart';
 import 'package:open_tv/player.dart';
 import 'package:open_tv/select_dialog.dart';
 
@@ -44,6 +46,8 @@ class _MediaLibraryState extends State<MediaLibrary> {
   PortalItem? _genre;
   PortalItem? _year;
   bool _showRecent = false;
+  // Without a key: one of ours whose subscription lacks it, or a stranger.
+  bool _subscriber = true;
   String _query = '';
 
   final List<PortalItem> _items = [];
@@ -83,9 +87,11 @@ class _MediaLibraryState extends State<MediaLibrary> {
         }
       } catch (_) {}
     }
+    final subscriber = portal != null || await Subscriber.isOne();
     if (!mounted) return;
     setState(() {
       _portal = portal;
+      _subscriber = subscriber;
       _ready = true;
     });
     if (portal != null) await _loadMenu();
@@ -339,6 +345,8 @@ class _MediaLibraryState extends State<MediaLibrary> {
       body: SafeArea(
         child: !_ready
             ? const Center(child: CircularProgressIndicator())
+            : _portal == null && !_subscriber
+            ? const LibraryOffer()
             : _portal == null
             ? _Message(
                 icon: Icons.lock_outline,

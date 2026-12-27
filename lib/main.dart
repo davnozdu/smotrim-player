@@ -9,6 +9,7 @@ import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
+import 'package:open_tv/backend/subscriber.dart';
 import 'package:open_tv/backend/updater.dart';
 import 'package:open_tv/home.dart';
 import 'package:open_tv/models/custom_shortcut.dart';
@@ -17,6 +18,7 @@ import 'package:open_tv/models/filters.dart';
 import 'package:open_tv/models/home_manager.dart';
 import 'package:open_tv/models/settings.dart';
 import 'package:open_tv/backend/utils.dart';
+import 'package:open_tv/offer.dart';
 import 'package:open_tv/restore_login.dart';
 import 'package:open_tv/tv_home.dart';
 
@@ -28,6 +30,7 @@ Future<void> main() async {
     ..maximumSizeBytes = 48 << 20 // ~48 MB
     ..maximumSize = 300;
   final hasSources = await Sql.hasSources();
+  final offer = await Subscriber.seesOffers();
   final settings = await SettingsService.getSettings();
   final hasTouchScreen = await Utils.hasTouchScreen();
   final isTV = await DeviceDetector.isTV();
@@ -35,6 +38,7 @@ Future<void> main() async {
   runApp(
     MyApp(
       skipSetup: hasSources,
+      offer: offer,
       settings: settings,
       hasTouchScreen: hasTouchScreen,
       isTV: isTV,
@@ -51,6 +55,8 @@ Future<void> main() async {
 
 class MyApp extends StatelessWidget {
   final bool skipSetup;
+  // Our service is offered before anything else (see [Subscriber]).
+  final bool offer;
   final Settings settings;
   final bool hasTouchScreen;
   final bool isTV;
@@ -60,6 +66,7 @@ class MyApp extends StatelessWidget {
   const MyApp({
     super.key,
     required this.skipSetup,
+    this.offer = false,
     required this.settings,
     required this.hasTouchScreen,
     required this.isTV,
@@ -173,7 +180,9 @@ class MyApp extends StatelessWidget {
       ),
       themeMode: ThemeMode.dark,
       debugShowCheckedModeBanner: false,
-      home: skipSetup
+      home: OfferGate(
+        show: offer,
+        child: skipSetup
           ? (settings.hotelMode ||
                     settings.forceTVMode ||
                     isTV ||
@@ -187,6 +196,7 @@ class MyApp extends StatelessWidget {
                     ),
                   ))
           : const RestoreLoginPage(),
+      ),
     );
   }
 }
