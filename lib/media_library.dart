@@ -1,8 +1,9 @@
 import 'dart:async';
-import 'dart:math' show max, min;
+import 'dart:math' show max;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_tv/backend/film_place.dart';
 import 'package:open_tv/backend/logo_cache.dart';
 import 'package:open_tv/backend/media_portal.dart';
@@ -35,7 +36,9 @@ class _MediaLibraryState extends State<MediaLibrary> {
   List<PortalItem> _categories = const [];
   List<PortalItem> _genres = const [];
   List<PortalItem> _years = const [];
-  List<PortalItem> _recent = const [];
+  List<RecentItem> _recent = const [];
+  // How far films and episodes were watched, by the portal's id.
+  Map<int, FilmPlace> _places = const {};
   int _category = 0;
   // Either of them covers the whole library, whatever the section.
   PortalItem? _genre;
@@ -108,6 +111,9 @@ class _MediaLibraryState extends State<MediaLibrary> {
       if (!mounted || request != _request) return;
       _category = 0;
       _pickNothing();
+      // Whoever is in the middle of something mostly comes for that.
+      _showRecent = _recent.isNotEmpty;
+      unawaited(Sql.forgetOldPlaces().then<void>((_) {}, onError: (_) {}));
       await _loadList();
     } catch (e) {
       if (mounted && request == _request) {
@@ -135,10 +141,11 @@ class _MediaLibraryState extends State<MediaLibrary> {
     if (_showRecent) {
       _request++; // whatever was still on its way
       setState(() {
-        _items.addAll(_recent);
+        _items.addAll([for (final r in _recent) r.item]);
         _loading = false;
         _error = null;
       });
+      await _loadPlaces();
     } else if (_query.isNotEmpty) {
       await _load({'cmd': 'search', 'query': _query});
     } else if (_filtered) {
@@ -165,6 +172,7 @@ class _MediaLibraryState extends State<MediaLibrary> {
         _next = page.items.isEmpty ? null : page.next;
         _loading = false;
       });
+      await _loadPlaces();
     } catch (e) {
       if (!mounted || request != _request) return;
       setState(() {
@@ -304,7 +312,24 @@ class _MediaLibraryState extends State<MediaLibrary> {
       ),
     );
     final recent = await MediaRecent.load();
-    if (mounted) setState(() => _recent = recent);
+    if (!mounted) return;
+    setState(() {
+      _recent = recent;
+      if (!_showRecent) return;
+      _items
+        ..clear()
+        ..addAll([for (final r in recent) r.item]);
+    });
+    await _loadPlaces();
+  }
+
+  Future<void> _loadPlaces() async {
+    final places = await _placesOf([
+      for (final i in _items)
+        if (i.kind == PortalKind.film) i.id,
+      for (final r in _recent) ?r.episode,
+    ]);
+    if (mounted) setState(() => _places = places);
   }
 
   @override
@@ -375,6 +400,7 @@ class _MediaLibraryState extends State<MediaLibrary> {
               icon: Icons.history,
               label: s.mediaRecent,
               selected: _showRecent,
+              autofocus: _showRecent,
               onTap: _pickRecent,
             ),
           for (var i = 0; i < _categories.length; i++)
@@ -385,7 +411,7 @@ class _MediaLibraryState extends State<MediaLibrary> {
                   !_filtered &&
                   !_showRecent &&
                   i == _category,
-              autofocus: i == 0,
+              autofocus: i == 0 && !_showRecent,
               onTap: () => _pickCategory(i),
             ),
         ],
@@ -427,9 +453,29 @@ class _MediaLibraryState extends State<MediaLibrary> {
                 : TextButton(onPressed: _retry, child: Text(s.mediaRetry)),
           );
         }
-        return _PosterCard(item: _items[i], onTap: () => _open(_items[i]));
+        final item = _items[i];
+        final watched = item.kind == PortalKind.series
+            ? _recent.where((r) => r.item.id == item.id).firstOrNull
+            : null;
+        return _PosterCard(
+          item: item,
+          place: _places[watched?.episode ?? item.id],
+          episode: watched?.episodeTitle ?? '',
+          onTap: () => _open(item),
+        );
       },
     );
+  }
+}
+
+/// How far these were watched, by the portal's id. Films of the library are not
+/// in the playlist's table: a negative id keeps their places apart.
+Future<Map<int, FilmPlace>> _placesOf(List<int> ids) async {
+  try {
+    final places = await Sql.getPlaces([for (final i in ids) -i]);
+    return places.map((id, place) => MapEntry(-id, place));
+  } catch (_) {
+    return const {};
   }
 }
 
@@ -450,9 +496,10 @@ class _MediaDetailsState extends State<MediaDetails> {
   List<PortalItem>? _episodes;
   PortalFilm? _film;
   Object? _error;
-  // Where each film or episode was left off, by id.
-  final Map<int, int> _positions = {};
-  final _nextKey = GlobalKey();
+  // How far the film or each episode was watched, by id.
+  Map<int, FilmPlace> _places = const {};
+  final _goOnFocus = FocusNode();
+  final _nextFocus = FocusNode();
 
   bool get _isSeries => widget.item.kind == PortalKind.series;
 
@@ -462,9 +509,16 @@ class _MediaDetailsState extends State<MediaDetails> {
     if (_isSeries) {
       _loadEpisodes();
     } else {
-      _loadPositions([widget.item]);
+      _loadPlaces([widget.item]);
       _loadFilm();
     }
+  }
+
+  @override
+  void dispose() {
+    _goOnFocus.dispose();
+    _nextFocus.dispose();
+    super.dispose();
   }
 
   Future<void> _loadFilm() async {
@@ -482,31 +536,20 @@ class _MediaDetailsState extends State<MediaDetails> {
     try {
       final page = await widget.portal.open(widget.item.request);
       if (!mounted) return;
-      await _loadPositions(page.items);
+      await _loadPlaces(page.items);
       if (!mounted) return;
       setState(() => _episodes = page.items);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        final next = _nextKey.currentContext;
-        if (next != null && next.mounted) {
-          Scrollable.ensureVisible(next, alignment: 0.5);
-        }
-      });
     } catch (e) {
       if (mounted) setState(() => _error = e);
     }
   }
 
-  Future<void> _loadPositions(List<PortalItem> items) async {
-    try {
-      for (final i in items) {
-        _positions[i.id] = await Sql.getPosition(_playerId(i)) ?? 0;
-      }
-    } catch (_) {}
-    if (mounted) setState(() {});
+  Future<void> _loadPlaces(List<PortalItem> items) async {
+    final places = await _placesOf([for (final i in items) i.id]);
+    if (mounted) setState(() => _places = places);
   }
 
-  // Films of the library are not in the database. A negative id keeps their
-  // saved positions apart from those of the playlist.
+  // See [_placesOf].
   static int _playerId(PortalItem i) => -i.id;
 
   Channel _channel(PortalItem item) => Channel(
@@ -544,7 +587,7 @@ class _MediaDetailsState extends State<MediaDetails> {
       settings = Settings();
     }
     if (!mounted) return;
-    unawaited(MediaRecent.add(widget.item));
+    if (!_isSeries) unawaited(MediaRecent.opened(widget.item));
     // The player goes from one episode to the next by itself.
     final all = [
       for (final i in _episodes ?? [item])
@@ -552,6 +595,13 @@ class _MediaDetailsState extends State<MediaDetails> {
     ];
     final playlist = [for (final i in all) _channel(i)];
     final index = max(0, all.indexOf(item));
+    final intro = _isSeries
+        ? (await MediaRecent.load())
+              .where((r) => r.item.id == widget.item.id)
+              .firstOrNull
+              ?.intro
+        : null;
+    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => Player(
@@ -559,29 +609,39 @@ class _MediaDetailsState extends State<MediaDetails> {
           channel: playlist[index],
           playlist: playlist,
           playlistIndex: index,
+          season: !_isSeries
+              ? null
+              : Season(
+                  intro: intro,
+                  onEpisode: (c) {
+                    final e = all.firstWhere((e) => _playerId(e) == c.id);
+                    MediaRecent.opened(
+                      widget.item,
+                      episode: e.id,
+                      title: e.title,
+                    );
+                  },
+                  onIntro: (i) => MediaRecent.intro(widget.item.id, i),
+                ),
         ),
       ),
     );
     // The player writes the position on its way out, without waiting for it.
     await Future<void>.delayed(const Duration(milliseconds: 400));
-    if (mounted) await _loadPositions(_episodes ?? [widget.item]);
+    if (!mounted) return;
+    await _loadPlaces(_episodes ?? [widget.item]);
+    // The player may have gone on by some episodes: back to the button that
+    // knows where the viewer is now.
+    if (mounted && _goOnFocus.context != null) _goOnFocus.requestFocus();
   }
 
   String? _left(PortalItem i) {
-    final sec = _positions[i.id] ?? 0;
-    if (sec < 30) return null;
-    return filmTime(Duration(seconds: sec));
+    final place = _places[i.id];
+    if (place == null || !place.halfway) return null;
+    return filmTime(Duration(seconds: place.seconds));
   }
 
-  bool _seen(PortalItem i) => _positions[i.id] == seenToTheEnd;
-
-  // Where the viewer goes on: the episode left halfway, else the one after the
-  // last seen.
-  int _nextEpisode(List<PortalItem> episodes) {
-    final half = episodes.lastIndexWhere((e) => _left(e) != null);
-    final seen = episodes.lastIndexWhere(_seen);
-    return half > seen ? half : min(seen + 1, episodes.length - 1);
-  }
+  bool _seen(PortalItem i) => _places[i.id]?.seen ?? false;
 
   @override
   Widget build(BuildContext context) {
@@ -595,6 +655,8 @@ class _MediaDetailsState extends State<MediaDetails> {
       if (item.age > 0) '${item.age}+',
       if (item.uhd) '4K' else if (item.fullHd) '1080p',
       if (!_isSeries && _seen(item)) s.mediaSeen,
+      if (_episodes?.where(_seen).length case final int seen when seen > 0)
+        s.mediaSeenOf(seen, _episodes!.length),
     ].join('  ·  ');
     final audio = _film?.audio ?? const [];
     return Scaffold(
@@ -642,6 +704,7 @@ class _MediaDetailsState extends State<MediaDetails> {
                         ),
                       ),
                     const SizedBox(height: 18),
+                    if (_isSeries) ?_goOnButton(s),
                     if (!_isSeries)
                       Wrap(
                         spacing: 12,
@@ -703,24 +766,144 @@ class _MediaDetailsState extends State<MediaDetails> {
         Center(child: CircularProgressIndicator()),
       ];
     }
-    final next = episodes.isEmpty ? 0 : _nextEpisode(episodes);
+    final next = _nextEpisode;
     return [
       const SizedBox(height: 18),
       for (var i = 0; i < episodes.length; i++)
-        ListTile(
-          key: i == next ? _nextKey : null,
-          autofocus: i == next,
-          leading: _seen(episodes[i])
-              ? const Icon(Icons.check_circle, color: Colors.white38)
-              : const Icon(Icons.play_circle_outline),
-          title: Text(episodes[i].title),
-          subtitle: _left(episodes[i]) == null
-              ? null
-              : Text(s.mediaContinue(_left(episodes[i])!)),
+        _EpisodeRow(
+          title: episodes[i].title,
+          place: _places[episodes[i].id],
+          current: i == next,
+          focusNode: i == next ? _nextFocus : null,
+          // With nothing to go on with there is no button to start from.
+          autofocus: next == null && i == 0,
           onTap: () => _play(episodes[i]),
         ),
     ];
   }
+
+  int? get _nextEpisode =>
+      episodeToGoOn([for (final e in _episodes ?? const []) _places[e.id]]);
+
+  // One press goes on where the viewer stopped, whichever episode that was.
+  Widget? _goOnButton(S s) {
+    final next = _nextEpisode;
+    if (next == null) return null;
+    final episode = _episodes![next];
+    final at = _left(episode);
+    return CallbackShortcuts(
+      // Straight to that episode, not through all those before it.
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowDown):
+            _nextFocus.requestFocus,
+      },
+      child: FilledButton.icon(
+        autofocus: true,
+        focusNode: _goOnFocus,
+        icon: const Icon(Icons.play_arrow),
+        label: Text(
+          at == null
+              ? s.mediaWatchEpisode(episode.title)
+              : s.mediaGoOn(episode.title, at),
+        ),
+        onPressed: () => _play(episode),
+      ),
+    );
+  }
+}
+
+/// An episode, and how much of it was watched.
+class _EpisodeRow extends StatelessWidget {
+  final String title;
+  final FilmPlace? place;
+  final bool current;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final VoidCallback onTap;
+  const _EpisodeRow({
+    required this.title,
+    required this.place,
+    required this.current,
+    required this.focusNode,
+    required this.autofocus,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final p = place;
+    final seen = p?.seen ?? false;
+    final note = p == null
+        ? null
+        : seen
+        ? s.mediaSeen
+        : !p.halfway
+        ? null
+        : p.length > 0
+        ? s.mediaPart(
+            filmTime(Duration(seconds: p.seconds)),
+            filmTime(Duration(seconds: p.length)),
+          )
+        : s.mediaContinue(filmTime(Duration(seconds: p.seconds)));
+    return ListTile(
+      focusNode: focusNode,
+      autofocus: autofocus,
+      leading: seen
+          ? const Icon(Icons.check_circle, color: Colors.green)
+          : Icon(
+              note == null ? Icons.play_circle_outline : Icons.play_circle_fill,
+              color: note == null ? null : _watchedColor,
+            ),
+      title: Text(
+        title,
+        style: TextStyle(
+          color: seen ? Colors.white54 : null,
+          fontWeight: current ? FontWeight.bold : null,
+        ),
+      ),
+      subtitle: note == null
+          ? null
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(note, style: const TextStyle(color: Colors.white60)),
+                if (p?.part case final part? when !seen)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: _WatchedBar(part),
+                  ),
+              ],
+            ),
+      onTap: onTap,
+      onFocusChange: (focused) {
+        if (focused) {
+          Scrollable.ensureVisible(
+            context,
+            alignment: 0.5,
+            duration: const Duration(milliseconds: 150),
+          );
+        }
+      },
+    );
+  }
+}
+
+const _watchedColor = Color(0xFF42A5F5);
+
+/// How much was watched.
+class _WatchedBar extends StatelessWidget {
+  final double part;
+  const _WatchedBar(this.part);
+
+  @override
+  Widget build(BuildContext context) => LinearProgressIndicator(
+    value: part,
+    minHeight: 4,
+    borderRadius: BorderRadius.circular(2),
+    color: _watchedColor,
+    backgroundColor: Colors.white24,
+  );
 }
 
 class _Poster extends StatelessWidget {
@@ -750,8 +933,17 @@ class _Poster extends StatelessWidget {
 
 class _PosterCard extends StatefulWidget {
   final PortalItem item;
+
+  /// How far it was watched; of a season, the [episode] watched last.
+  final FilmPlace? place;
+  final String episode;
   final VoidCallback onTap;
-  const _PosterCard({required this.item, required this.onTap});
+  const _PosterCard({
+    required this.item,
+    required this.place,
+    required this.episode,
+    required this.onTap,
+  });
 
   @override
   State<_PosterCard> createState() => _PosterCardState();
@@ -774,6 +966,8 @@ class _PosterCardState extends State<_PosterCard> {
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
+    // A glance leaves no mark.
+    final place = widget.place?.part == null ? null : widget.place;
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: widget.onTap,
@@ -819,6 +1013,11 @@ class _PosterCardState extends State<_PosterCard> {
                           ),
                         ),
                       ),
+                    if (place != null || widget.episode.isNotEmpty)
+                      Align(
+                        alignment: Alignment.bottomCenter,
+                        child: _WatchedStrip(place, widget.episode),
+                      ),
                   ],
                 ),
               ),
@@ -838,6 +1037,48 @@ class _PosterCardState extends State<_PosterCard> {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Along the bottom of a poster: the episode and how much of it was watched.
+class _WatchedStrip extends StatelessWidget {
+  final FilmPlace? place;
+  final String episode;
+  const _WatchedStrip(this.place, this.episode);
+
+  @override
+  Widget build(BuildContext context) {
+    final seen = place?.seen ?? false;
+    final part = place?.part;
+    return Container(
+      color: Colors.black.withValues(alpha: 0.75),
+      padding: const EdgeInsets.fromLTRB(8, 5, 8, 7),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (seen || episode.isNotEmpty)
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    episode.isNotEmpty ? episode : S.of(context).mediaSeen,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                  ),
+                ),
+                if (seen)
+                  const Icon(Icons.check_circle, size: 15, color: Colors.green),
+              ],
+            ),
+          if (part != null && !seen)
+            Padding(
+              padding: EdgeInsets.only(top: episode.isEmpty ? 2 : 5),
+              child: _WatchedBar(part),
+            ),
         ],
       ),
     );

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_tv/backend/film_master.dart';
+import 'package:open_tv/backend/intro.dart';
 import 'package:open_tv/film_bar.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/media_type.dart';
@@ -51,7 +52,12 @@ Channel film(int id) => Channel(
   catchupDays: 0,
 );
 
-Future<void> open(WidgetTester t, {int films = 1, int index = 0}) async {
+Future<void> open(
+  WidgetTester t, {
+  int films = 1,
+  int index = 0,
+  Season? season,
+}) async {
   t.view.physicalSize = const Size(1920, 1080);
   t.view.devicePixelRatio = 2;
   addTearDown(t.view.reset);
@@ -63,6 +69,7 @@ Future<void> open(WidgetTester t, {int films = 1, int index = 0}) async {
         channel: list[index],
         playlist: list,
         playlistIndex: index,
+        season: season,
         settings: Settings(
           resumePlayback: false,
           epgUrl: '',
@@ -527,6 +534,57 @@ void main() {
       await wait(t, 3);
       expect(exo.loads.last.url, address(2));
       expect(exo.alive, hasLength(1));
+      await close(t);
+    });
+
+    testWidgets('tells which one is being watched', (t) async {
+      final told = <int?>[];
+      await open(
+        t,
+        films: 3,
+        season: Season(onEpisode: (c) => told.add(c.id)),
+      );
+      expect(told, [-1]);
+      await press(t, [LogicalKeyboardKey.mediaTrackNext]);
+      await wait(t, 3);
+      expect(told, [-1, -2]);
+      await close(t);
+    });
+
+    testWidgets('titles wound past are offered to be skipped next', (t) async {
+      final kept = <Intro?>[];
+      await open(t, films: 3, season: Season(onIntro: kept.add));
+      await wait(t, 30);
+      expect(find.textContaining('Skip intro'), findsNothing);
+      final from = at;
+      await press(t, [right, right, right, right, right, right]);
+      await wait(t, 20);
+      expect(kept.single!.from, closeTo(from, 1));
+      expect(kept.single!.to, closeTo(from + 60, 1));
+
+      await press(t, [LogicalKeyboardKey.mediaTrackNext]);
+      await wait(t, 12);
+      expect(find.textContaining('Skip intro'), findsNothing);
+      await wait(t, 22);
+      expect(find.textContaining('Skip intro'), findsOneWidget);
+      await press(t, [ok]);
+      await wait(t, 2);
+      expect(at, inInclusiveRange(kept.single!.to, kept.single!.to + 4));
+      expect(find.textContaining('Skip intro'), findsNothing);
+      expect(exo.playing, isTrue);
+      await wait(t, 20);
+      expect(kept, hasLength(1)); // the skip itself teaches nothing
+      await close(t);
+    });
+
+    testWidgets('the offer steps aside for the buttons', (t) async {
+      await open(t, films: 2, season: const Season(intro: Intro(14, 90)));
+      await wait(t, 6);
+      expect(find.textContaining('Skip intro'), findsOneWidget);
+      await press(t, [right]); // winding by hand
+      expect(find.textContaining('Skip intro'), findsNothing);
+      await wait(t, 2);
+      expect(at, lessThan(40));
       await close(t);
     });
 

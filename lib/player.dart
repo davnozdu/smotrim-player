@@ -14,6 +14,7 @@ import 'package:marquee/marquee.dart';
 import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/film_master.dart';
 import 'package:open_tv/backend/film_place.dart';
+import 'package:open_tv/backend/intro.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
 import 'package:open_tv/backend/same_channel.dart';
 import 'package:open_tv/backend/sql.dart';
@@ -45,6 +46,8 @@ class Player extends StatefulWidget {
   // lazily loads all livestreams of the channel's source.
   final List<Channel>? playlist;
   final int playlistIndex;
+  // Set when the playlist is a season of a series.
+  final Season? season;
   const Player({
     super.key,
     required this.channel,
@@ -52,9 +55,19 @@ class Player extends StatefulWidget {
     this.archiveStart,
     this.playlist,
     this.playlistIndex = 0,
+    this.season,
   });
   @override
   State<StatefulWidget> createState() => _PlayerState();
+}
+
+/// What the player tells about a season while its episodes are watched.
+class Season {
+  /// Where the opening titles are, if known from an episode before.
+  final Intro? intro;
+  final void Function(Channel episode)? onEpisode;
+  final void Function(Intro?)? onIntro;
+  const Season({this.intro, this.onEpisode, this.onIntro});
 }
 
 class _PlayerState extends State<Player> with WidgetsBindingObserver {
@@ -206,6 +219,16 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   Timer? _nextTimer;
   static const _nextAfter = 8;
   DateTime _placeSaved = clock.now();
+  // The opening titles of an episode: where winding began, and whether
+  // skipping them is offered right now.
+  late final IntroWatch? _intro = widget.season == null
+      ? null
+      : IntroWatch(
+          widget.season!.intro,
+          (i) => widget.season!.onIntro?.call(i),
+        );
+  Duration? _windFrom;
+  bool _offerSkip = false;
   // True only when the *user* paused. The watchdog must never fight a
   // deliberate pause, but it must still recover a stream that is stopped for
   // any other reason (failed load, fatal decoder error, dead socket).
@@ -710,6 +733,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       // deliberate pause so the watchdog doesn't restart it behind the user.
       _userPaused = true;
       _trackArchive();
+      if (_isMovie) _savePlace();
       _pausedAt = clock.now();
       _controller?.pause();
     }
@@ -1006,6 +1030,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       return;
     }
     if (_isMovie) {
+      widget.season?.onEpisode?.call(_ch);
       try {
         _moviePos = await _savedPlace();
       } catch (_) {}
@@ -1768,6 +1793,8 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (c.isPlaying() ?? false) {
       _userPaused = true; // deliberate pause — the watchdog must leave it alone
       _trackArchive();
+      // Many leave it paused and switch the box off at the wall.
+      if (_isMovie) _savePlace();
       _pausedAt = clock.now();
       c.pause();
     } else {
@@ -1891,6 +1918,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _cancelNext();
     if (to > last) to = last;
     if (to < Duration.zero) to = Duration.zero;
+    _windFrom ??= _position;
     setState(() => _windTarget = to);
     _windTimer?.cancel();
     if (dropped) _windTimer = Timer(_windSettle, _applyWind);
@@ -1905,6 +1933,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     final over = _movieEnded;
     _movieEnded = false;
     _moviePos = to;
+    final from = _windFrom;
+    _windFrom = null;
+    if (from != null) _intro?.jumped(from.inSeconds, to.inSeconds);
     try {
       await c.seekTo(to);
       if (over && !_userPaused) await c.play();
@@ -1917,7 +1948,18 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
 
   void _cancelWind() {
     _windTimer?.cancel();
+    _windFrom = null;
     setState(() => _windTarget = null);
+  }
+
+  void _skipIntro() {
+    final to = _intro?.take();
+    if (to == null) return;
+    setState(() {
+      _offerSkip = false;
+      _windTarget = Duration(seconds: to);
+    });
+    _applyWind();
   }
 
   // One press is ten seconds. Held down, the steps grow, but a short episode
@@ -1944,6 +1986,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         k == LogicalKeyboardKey.select || k == LogicalKeyboardKey.enter;
     if (_nextIn != null && enter) {
       if (pressed) _openEpisode(1);
+      return KeyEventResult.handled;
+    }
+    if (_offerSkip && !_controlsVisible && enter) {
+      if (pressed) _skipIntro();
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.mediaPlayPause ||
@@ -2002,9 +2048,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (clock.now().difference(_placeSaved) >= const Duration(minutes: 1)) {
       _savePlace();
     }
+    final offer =
+        _windTarget == null &&
+        (_intro?.tick(_position.inSeconds, _duration.inSeconds) ?? false);
+    if (offer != _offerSkip) setState(() => _offerSkip = offer);
   }
 
-  void _savePlace() {
+  void _savePlace({bool movingOn = false}) {
     _placeSaved = clock.now();
     final id = _ch.id;
     if (id == null) return;
@@ -2018,9 +2068,15 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       length: _movieReady ? _duration : Duration.zero,
       ended: _movieEnded,
       seenBefore: _seenBefore,
+      movingOn: movingOn,
     );
+    if (place == null) return;
     unawaited(
-      Sql.setPosition(id, place).then<void>((_) {}, onError: (_) {}),
+      Sql.setPosition(
+        id,
+        place,
+        length: _movieReady ? _duration.inSeconds : 0,
+      ).then<void>((_) {}, onError: (_) {}),
     );
   }
 
@@ -2174,7 +2230,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (!_isMovie || to < 0 || to >= _playlist.length) return;
     _cancelNext();
     _windTimer?.cancel();
-    if (!_movieEnded) _savePlace();
+    if (!_movieEnded) _savePlace(movingOn: by > 0);
     final aspect = _aspectIdx;
     _changeChannel(() => _index = to);
     _aspectIdx = aspect; // the picture keeps the shape the viewer gave it
@@ -2183,6 +2239,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _moviePos = Duration.zero;
     _movieReady = false;
     _movieEnded = false;
+    _windFrom = null;
+    _offerSkip = false;
+    _intro?.opened();
+    widget.season?.onEpisode?.call(_ch);
     await _controller?.pause(); // not the old one while the new one loads
     _userPaused = false;
     final session = _session;
@@ -2369,6 +2429,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
                   ),
                 _buildOverlay(context),
                 if (_nextIn != null) _buildNext(context),
+                if (_offerSkip && !_controlsVisible) _buildSkip(context),
               ],
             ),
           ),
@@ -2720,6 +2781,40 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       focused: _controlsVisible && _onBar,
       onDrag: (to) => _windTo(to, dropped: false),
       onDrop: _applyWind,
+    );
+  }
+
+  Widget _buildSkip(BuildContext context) {
+    final s = S.of(context);
+    return Positioned(
+      right: 32,
+      bottom: 32,
+      child: GestureDetector(
+        onTap: _skipIntro,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+          decoration: BoxDecoration(
+            color: Colors.black87,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.white, width: 2),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.fast_forward, color: Colors.white),
+              const SizedBox(width: 10),
+              Text(
+                s.skipIntro,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 

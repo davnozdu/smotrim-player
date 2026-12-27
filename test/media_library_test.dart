@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:open_tv/backend/media_portal.dart';
 import 'package:open_tv/backend/media_recent.dart';
+import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/media_library.dart';
 
 import 'support/fake_exo.dart';
@@ -136,20 +137,32 @@ void recents() {
   })!;
 
   test('what was watched comes first, once, and survives being stored', () {
-    var list = <PortalItem>[];
+    var list = <RecentItem>[];
     for (final id in [1, 2, 3, 1]) {
-      list = MediaRecent.withNewest(list, item(id));
+      list = MediaRecent.withNewest(
+        list,
+        RecentItem(item(id), at: 7, episode: id * 10, episodeTitle: 'E$id'),
+      );
     }
-    expect([for (final i in list) i.id], [1, 3, 2]);
+    expect([for (final r in list) r.item.id], [1, 3, 2]);
     final back = MediaRecent.parse(
-      jsonEncode([for (final i in list) i.toJson()]),
+      jsonEncode([for (final r in list) r.toJson()]),
     );
-    expect([for (final i in back) i.id], [1, 3, 2]);
-    expect(back.first.kind, PortalKind.series);
-    expect(back.first.request, {'cmd': 'flick', 'fid': 1});
-    expect(back.last.url, 'http://v/2');
-    expect(back.last.imdb, 6.5);
-    expect(back.last.uhd, isTrue);
+    expect([for (final r in back) r.item.id], [1, 3, 2]);
+    expect(back.first.item.kind, PortalKind.series);
+    expect(back.first.item.request, {'cmd': 'flick', 'fid': 1});
+    expect((back.first.at, back.first.episode), (7, 10));
+    expect(back.first.episodeTitle, 'E1');
+    expect(back.last.item.url, 'http://v/2');
+    expect(back.last.item.imdb, 6.5);
+    expect(back.last.item.uhd, isTrue);
+  });
+
+  test('a list of the version before is still read', () {
+    final back = MediaRecent.parse(jsonEncode([item(4).toJson()]));
+    expect(back.single.item.id, 4);
+    expect(back.single.episode, isNull);
+    expect(back.single.at, closeTo(epochNow(), 5));
   });
 }
 

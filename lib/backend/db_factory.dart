@@ -6,7 +6,13 @@ class DbFactory {
 
   static Future<SqliteDatabase> _createDB() async {
     var db = SqliteDatabase(path: "${await Utils.appDir}/db.sqlite");
-    var migrations = SqliteMigrations()
+    await migrations().migrate(db);
+    return db;
+  }
+
+  /// Every step up to [version]; all of them unless a test wants an old one.
+  static SqliteMigrations migrations([int version = 6]) {
+    return SqliteMigrations()
       ..add(SqliteMigration(1, (tx) async {
         await tx.execute('''
         CREATE TABLE "sources" (
@@ -143,9 +149,18 @@ class DbFactory {
         // working until the playlist is refreshed and the real value arrives.
         await tx.execute(
             'ALTER TABLE channels ADD COLUMN catchup_days integer;');
-      }));
-    await migrations.migrate(db);
-    return db;
+      }))
+      ..add(SqliteMigration(6, (tx) async {
+        // How long the film is, to show how much of it was watched, and when
+        // that was: the history is kept for a limited time.
+        await tx.execute(
+            'ALTER TABLE movie_positions ADD COLUMN length integer;');
+        await tx.execute(
+            'ALTER TABLE movie_positions ADD COLUMN watched_at integer;');
+        await tx.execute(
+            "UPDATE movie_positions SET watched_at = strftime('%s', 'now');");
+      }))
+      ..migrations.removeWhere((m) => m.toVersion > version);
   }
 
   // `_db ??= await _createDB()` would let two concurrent callers (e.g. the

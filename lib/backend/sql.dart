@@ -1,6 +1,8 @@
 import 'dart:collection';
 
+import 'package:clock/clock.dart';
 import 'package:open_tv/backend/db_factory.dart';
+import 'package:open_tv/backend/film_place.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/channel_http_headers.dart';
 import 'package:open_tv/models/channel_preserve.dart';
@@ -14,6 +16,8 @@ import 'package:sqlite_async/sqlite3.dart';
 import 'package:sqlite_async/sqlite_async.dart';
 
 const int pageSize = 36;
+
+int epochNow() => clock.now().millisecondsSinceEpoch ~/ 1000;
 
 class Sql {
   static Future<void> commitWrite(
@@ -314,6 +318,23 @@ class Sql {
     return result?.columnAt(0) as String?;
   }
 
+  /// Reads a setting and writes what [change] makes of it, with nothing else
+  /// written in between.
+  static Future<void> changeSetting(
+    String key,
+    String Function(String? value) change,
+  ) async {
+    var db = await DbFactory.db;
+    await db.writeTransaction((tx) async {
+      final row = await tx.getOptional(
+          'SELECT value FROM settings WHERE key = ?', [key]);
+      await tx.execute('''
+        INSERT INTO settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      ''', [key, change(row?.columnAt(0))]);
+    });
+  }
+
   static Future<void> setSetting(String key, String? value) async {
     var db = await DbFactory.db;
     if (value == null) {
@@ -529,15 +550,51 @@ class Sql {
     ''', [enabled, sourceId]);
   }
 
-  static Future setPosition(int channelId, int seconds) async {
+  /// How long the viewer's film history is kept. A thousand films take less
+  /// than 100 KB.
+  static const historyDays = 365;
+
+  /// [length] 0: not known, what was known before stays.
+  static Future<void> setPosition(
+    int channelId,
+    int seconds, {
+    int length = 0,
+  }) async {
     var db = await DbFactory.db;
     await db.execute('''
-      INSERT INTO movie_positions (channel_id, position)
-      VALUES (?, ?)
+      INSERT INTO movie_positions (channel_id, position, length, watched_at)
+      VALUES (?, ?, ?, ?)
       ON CONFLICT (channel_id)
       DO UPDATE SET
-      position = excluded.position;
-    ''', [channelId, seconds]);
+      position = excluded.position,
+      length = CASE WHEN excluded.length > 0
+        THEN excluded.length ELSE length END,
+      watched_at = excluded.watched_at;
+    ''', [channelId, seconds, length, epochNow()]);
+  }
+
+  /// How far each of these was watched; those never opened are left out.
+  static Future<Map<int, FilmPlace>> getPlaces(List<int> channelIds) async {
+    if (channelIds.isEmpty) return const {};
+    var db = await DbFactory.db;
+    final rows = await db.getAll('''
+      SELECT channel_id, position, length, watched_at FROM movie_positions
+      WHERE channel_id IN (${List.filled(channelIds.length, '?').join(',')})
+    ''', channelIds);
+    return {
+      for (final r in rows)
+        r.columnAt(0) as int: FilmPlace(
+          seconds: r.columnAt(1) ?? 0,
+          length: r.columnAt(2) ?? 0,
+          at: r.columnAt(3) ?? 0,
+        ),
+    };
+  }
+
+  static Future<void> forgetOldPlaces() async {
+    var db = await DbFactory.db;
+    await db.execute('DELETE FROM movie_positions WHERE watched_at < ?',
+        [epochNow() - historyDays * 24 * 3600]);
   }
 
   static Future<int?> getPosition(int channelId) async {
@@ -584,6 +641,7 @@ class Sql {
       await tx.execute(
           'UPDATE channels SET favorite = 0, last_watched = NULL');
       await tx.execute('DELETE FROM movie_positions');
+      await tx.execute("DELETE FROM settings WHERE key = 'mediaRecent'");
     });
     await setSetting('activeChannelId', null);
   }

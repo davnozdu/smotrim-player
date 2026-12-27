@@ -104,6 +104,8 @@ class S {
     'ОК — сразу, «Назад» — остаться',
     'ОК — одразу, «Назад» — залишитися',
   );
+  String get skipIntro =>
+      _t('Skip intro  ·  OK', 'Пропустить заставку  ·  ОК', 'Пропустити заставку  ·  ОК');
   String get noOtherAudio => _t(
     'This stream has a single audio track',
     'В этом потоке одна аудиодорожка',
@@ -872,4 +874,18 @@ class S {
   String get mediaWatch => _t('Watch', 'Смотреть', 'Дивитися');
   String mediaContinue(String at) =>
       _t('Continue from $at', 'Продолжить с $at', 'Продовжити з $at');
+  String mediaGoOn(String episode, String at) => _t(
+    'Continue: $episode, from $at',
+    'Продолжить: $episode, с $at',
+    'Продовжити: $episode, з $at',
+  );
+  String mediaWatchEpisode(String episode) =>
+      _t('Watch: $episode', 'Смотреть: $episode', 'Дивитися: $episode');
+  String mediaSeenOf(int seen, int all) => _t(
+    'Seen $seen of $all',
+    'Просмотрено $seen из $all',
+    'Переглянуто $seen із $all',
+  );
+  String mediaPart(String at, String length) =>
+      _t('$at of $length', '$at из $length', '$at із $length');
 }
