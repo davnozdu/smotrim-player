@@ -620,6 +620,26 @@ class S {
     'Поток прервался, переподключаемся…',
     'Потік перервався, перепідключаємося…',
   );
+  String get otherStreams => _t(
+    'Other streams of this channel:',
+    'Другие потоки этого канала:',
+    'Інші потоки цього каналу:',
+  );
+  String get otherStreamsDead => _t(
+    'The other streams do not respond either. Check the internet.',
+    'Другие потоки тоже не отвечают. Проверьте интернет.',
+    'Інші потоки теж не відповідають. Перевірте інтернет.',
+  );
+  String get autoSwitchStream => _t(
+    'Switch streams automatically',
+    'Переключать поток автоматически',
+    'Перемикати потік автоматично',
+  );
+  String get autoSwitchStreamSub => _t(
+    'If a channel hangs, open another stream of it that works',
+    'Если канал завис — включить другой его поток, который работает',
+    'Якщо канал завис — увімкнути інший його потік, який працює',
+  );
   String get autostartMenu => _t('Menu', 'Меню', 'Меню');
   String get autostartLast =>
       _t('Last channel', 'Последний канал', 'Останній канал');
@@ -788,28 +808,10 @@ class S {
   );
   String get mediaSearch => _t('Search', 'Поиск', 'Пошук');
   String get mediaGenre => _t('Genre', 'Жанр', 'Жанр');
-  String get mediaKey => _t('Key', 'Ключ', 'Ключ');
-  String get mediaEnterKey =>
-      _t('Enter the library key', 'Ввести ключ медиатеки', 'Ввести ключ медіатеки');
-  String get mediaNoKey => _t(
-    'The film library opens with a key from your provider. It is entered once.',
-    'Медиатека открывается по ключу от вашего провайдера. Его нужно ввести один раз.',
-    'Медіатека відкривається за ключем від вашого провайдера. Його потрібно ввести один раз.',
-  );
-  String get mediaKeyHelp => _t(
-    'Copy the whole line from your provider\'s account, for “OTT Player”.',
-    'Скопируйте строку целиком из личного кабинета провайдера — ту, что для «OTT Player».',
-    'Скопіюйте рядок повністю з особистого кабінету провайдера — той, що для «OTT Player».',
-  );
-  String get mediaKeyFormat => _t(
-    'The line should look like portal::[key:…]http://…',
-    'Строка должна выглядеть так: portal::[key:…]http://…',
-    'Рядок має виглядати так: portal::[key:…]http://…',
-  );
   String get mediaRefused => _t(
-    'The provider did not accept the key: it is wrong or the subscription has ended.',
-    'Провайдер не принял ключ: он неверный или закончилась подписка.',
-    'Провайдер не прийняв ключ: він неправильний або закінчилася підписка.',
+    'The film library is not available for your subscription. Contact support.',
+    'Медиатека недоступна для вашей подписки. Обратитесь в поддержку.',
+    'Медіатека недоступна для вашої підписки. Зверніться до підтримки.',
   );
   String get mediaUnavailable => _t(
     'The film library is not responding. Check the connection.',

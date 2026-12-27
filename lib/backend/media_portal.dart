@@ -10,8 +10,9 @@ import 'package:open_tv/backend/sql.dart';
 /// request copied from an earlier answer. The menu, the lists and the seasons
 /// all come back as a list of items, each carrying the request that opens it.
 ///
-/// The key belongs to the subscriber. It is typed in once and kept on the
-/// device; it must never end up in the source code, which is public.
+/// The key belongs to the subscriber. It comes from our server together with
+/// the playlist (see PortalSync) and is kept on the device; it must never end up
+/// in the source code, which is public.
 class MediaPortal {
   final Uri address;
   final String key;

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/epg_timezone.dart';
 import 'package:open_tv/backend/identity_service.dart';
@@ -816,6 +817,18 @@ class _SettingsState extends State<SettingsView> {
                     onTap: () async => await _showInactivityDialog(context),
                   ),
                   ListTile(
+                    leading: const Icon(Icons.alt_route),
+                    title: Text(s.autoSwitchStream),
+                    subtitle: Text(s.autoSwitchStreamSub),
+                    trailing: Switch(
+                      value: settings.autoSwitchStream,
+                      onChanged: (bool value) {
+                        setState(() => settings.autoSwitchStream = value);
+                        updateSettings();
+                      },
+                    ),
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.play_circle_outline),
                     title: Text(s.resumePlayback),
                     subtitle: Text(s.resumePlaybackSub),
@@ -874,17 +887,18 @@ class _SettingsState extends State<SettingsView> {
                     onTap: () async => await _showEpgUrlDialog(),
                   ),
                   // Also the way in on a phone, which has no tile menu.
-                  ListTile(
-                    leading: const Icon(Icons.movie_filter),
-                    title: Text(s.mediaLibraryBeta),
-                    subtitle: Text(s.mediaLibrarySub),
-                    onTap: () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const MediaLibrary(),
+                  if (PortalSync.available.value)
+                    ListTile(
+                      leading: const Icon(Icons.movie_filter),
+                      title: Text(s.mediaLibraryBeta),
+                      subtitle: Text(s.mediaLibrarySub),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => const MediaLibrary(),
+                        ),
                       ),
                     ),
-                  ),
                   ListTile(
                     leading: const Icon(Icons.password),
                     title: Text(s.showPinCode),

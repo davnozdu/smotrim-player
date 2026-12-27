@@ -25,6 +25,7 @@ const hiddenCategoriesProp = "hiddenCategories";
 const categoryPinsProp = "categoryPins";
 const inactivityMinutesProp = "inactivityMinutes";
 const resumePlaybackProp = "resumePlayback";
+const autoSwitchStreamProp = "autoSwitchStream";
 const autostartOnBootProp = "autostartOnBoot";
 const autostartActionProp = "autostartAction";
 const autostartCategoryIdProp = "autostartCategoryId";
@@ -116,6 +117,7 @@ class SettingsService {
     if (inactivity != null) {
       settings.inactivityMinutes = int.parse(inactivity);
     }
+    settings.autoSwitchStream = settingsMap[autoSwitchStreamProp] == "1";
     var resume = settingsMap[resumePlaybackProp];
     if (resume != null) {
       settings.resumePlayback = int.parse(resume) == 1;
@@ -184,6 +186,7 @@ class SettingsService {
         jsonEncode(settings.hiddenCategories.toList());
     settingsMap[categoryPinsProp] = jsonEncode(settings.categoryPins);
     settingsMap[inactivityMinutesProp] = settings.inactivityMinutes.toString();
+    settingsMap[autoSwitchStreamProp] = settings.autoSwitchStream ? "1" : "0";
     settingsMap[resumePlaybackProp] = (settings.resumePlayback ? 1 : 0)
         .toString();
     settingsMap[autostartOnBootProp] = (settings.autostartOnBoot ? 1 : 0)

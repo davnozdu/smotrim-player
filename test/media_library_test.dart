@@ -153,12 +153,12 @@ void main() {
     expect(find.text('Film 0'), findsNothing);
   });
 
-  testWidgets('a refused key says so and offers to enter another', (t) async {
+  testWidgets('a refused key says so', (t) async {
     await open(
       t,
       by: (_) => {'type': 'error', 'description': 'subscription required'},
     );
-    expect(find.textContaining('did not accept the key'), findsOneWidget);
-    expect(find.text('Enter the library key'), findsOneWidget);
+    expect(find.textContaining('not available for your'), findsOneWidget);
+    expect(find.text('Try again'), findsOneWidget);
   });
 }

@@ -26,6 +26,8 @@ class Settings {
   // Ask "Still watching?" after this many minutes of remote inactivity.
   // 0 = never (disabled).
   int inactivityMinutes;
+  // When a channel hangs, go to another stream of it without asking.
+  bool autoSwitchStream;
   // Resume the last channel if the box was turned off while watching it.
   bool resumePlayback;
   // Launch the app automatically after the device boots.
@@ -64,6 +66,7 @@ class Settings {
     Set<String>? hiddenCategories,
     Map<String, String>? categoryPins,
     this.inactivityMinutes = 180, // default: 3 hours
+    this.autoSwitchStream = false,
     this.resumePlayback = true,
     this.autostartOnBoot = false,
     this.autostartAction = AutostartAction.menu,

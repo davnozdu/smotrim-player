@@ -62,12 +62,16 @@ class FakeExo extends VideoPlayerPlatform {
     net = Net.up;
     players.clear();
     loads.clear();
+    stuckUrls.clear();
   }
 
   /// Call inside the test body: the timer has to live on the test's clock.
   void start() => _tick = Timer.periodic(step, (_) => _step());
 
   Net net = Net.up;
+
+  /// Streams that load for ever although the line is fine.
+  final stuckUrls = <String>{};
 
   /// Media held ahead of the picture when all is well.
   Duration cushion = const Duration(seconds: 10);
@@ -102,7 +106,8 @@ class FakeExo extends VideoPlayerPlatform {
           net != Net.blackhole &&
           !p.hung &&
           !waitsForTimeout &&
-          !p.url!.contains('dead');
+          !p.url!.contains('dead') &&
+          !stuckUrls.any(p.url!.contains);
       if (up) {
         p.waitingSince = null;
         if (!p.ready) {

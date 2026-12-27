@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_tv/backend/identity_service.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/boot_wait_screen.dart';
@@ -37,11 +40,34 @@ class _TvHomeState extends State<TvHome> {
   DateTime? _lastBackAt;
   String? _subscriberId;
   bool _hideId = false;
+  Timer? _portalTimer;
 
   @override
   void initState() {
     super.initState();
+    PortalSync.available.addListener(_onPortal);
+    PortalSync.load();
+    // After the start, so as not to hold up a channel that opens by itself; and
+    // now and then, because a box may keep the app running for weeks.
+    _portalTimer = Timer(const Duration(seconds: 8), () {
+      PortalSync.refresh();
+      _portalTimer = Timer.periodic(
+        const Duration(hours: 6),
+        (_) => PortalSync.refresh(),
+      );
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
+  }
+
+  @override
+  void dispose() {
+    PortalSync.available.removeListener(_onPortal);
+    _portalTimer?.cancel();
+    super.dispose();
+  }
+
+  void _onPortal() {
+    if (mounted) setState(() {});
   }
 
   // Loads settings once, then runs identity init and the autostart/resume flow
@@ -293,6 +319,7 @@ class _TvHomeState extends State<TvHome> {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
+    final films = PortalSync.available.value && !widget.hotelMode;
     // In hotel mode every tile reveals the PIN unlock on a long press (hold OK).
     final VoidCallback? unlock = widget.hotelMode ? _openHotelUnlock : null;
     return PopScope(
@@ -395,8 +422,10 @@ class _TvHomeState extends State<TvHome> {
                   ),
                   onLongPress: unlock,
                 ),
-                if (!widget.hotelMode)
+                // Only for those who have one.
+                if (films)
                   MenuTile(
+                    key: const ValueKey('films'),
                     icon: Icons.movie_filter,
                     label: s.mediaLibrary,
                     color: LinearGradient(
@@ -406,9 +435,8 @@ class _TvHomeState extends State<TvHome> {
                     ),
                     onTap: () => _navMediaLibrary(context),
                   ),
-                // Force a line break: what to watch above, the account below.
-                if (!widget.hotelMode)
-                  const SizedBox(width: double.infinity),
+                // Force a line break after the fourth tile, whichever it is.
+                if (films) const SizedBox(width: double.infinity),
                 if (!widget.hotelMode)
                   MenuTile(
                     icon: Icons.how_to_reg,
@@ -424,6 +452,8 @@ class _TvHomeState extends State<TvHome> {
                           const SubscriptionDialog(becomeSubscriber: true),
                     ),
                   ),
+                if (!films && !widget.hotelMode)
+                  const SizedBox(width: double.infinity),
                 if (!widget.hotelMode)
                   MenuTile(
                     icon: Icons.card_membership,

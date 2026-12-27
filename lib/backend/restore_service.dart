@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:open_tv/backend/identity_service.dart';
 import 'package:open_tv/backend/m3u.dart';
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/backend/utils.dart';
 import 'package:open_tv/l10n/strings.dart';
@@ -142,5 +143,9 @@ class RestoreService {
     // 4) Switch to it and adopt the credentials as this device's identity.
     await Sql.activateOnlySource(sourceName);
     await IdentityService.save(id, pin);
+
+    // 5) The film library, if this subscriber has one. Comes last and cannot
+    //    fail: the playlist is in place whatever happens to it.
+    await PortalSync.remember(body);
   }
 }

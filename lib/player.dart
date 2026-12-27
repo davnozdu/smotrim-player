@@ -12,7 +12,9 @@ import 'package:flutter/services.dart';
 import 'package:marquee/marquee.dart';
 import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
+import 'package:open_tv/backend/same_channel.dart';
 import 'package:open_tv/backend/sql.dart';
+import 'package:open_tv/backend/stream_probe.dart';
 import 'package:open_tv/models/channel.dart';
 import 'package:open_tv/models/channel_http_headers.dart';
 import 'package:open_tv/models/id_data.dart';
@@ -39,6 +41,9 @@ class Player extends StatefulWidget {
   // lazily loads all livestreams of the channel's source.
   final List<Channel>? playlist;
   final int playlistIndex;
+  // Tells whether a stream gives video; replaced in tests.
+  final Future<bool> Function(String url, {Map<String, String> headers})
+  checkStream;
   const Player({
     super.key,
     required this.channel,
@@ -46,6 +51,7 @@ class Player extends StatefulWidget {
     this.archiveStart,
     this.playlist,
     this.playlistIndex = 0,
+    this.checkStream = streamAlive,
   });
   @override
   State<StatefulWidget> createState() => _PlayerState();
@@ -210,6 +216,25 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   static const _zapSettle = Duration(milliseconds: 350);
   // A held-down channel key repeats 20 times a second; nobody can read that.
   static const _zapRepeat = Duration(milliseconds: 150);
+  // Other streams of a channel that hangs, offered on screen. Nothing of this
+  // runs while the picture does: no search, no checks.
+  static const _offerAfter = Duration(seconds: 3);
+  static const _offerRecheck = Duration(seconds: 10);
+  // OK pressed for something else just as the tiles appear picks nothing.
+  static const _offerSettle = Duration(milliseconds: 400);
+  // A stream that hung is not switched to automatically for this long.
+  static const _hungFor = Duration(minutes: 5);
+  DateTime? _stuckSince;
+  bool _offering = false;
+  bool _offerDismissed = false;
+  bool _offerTouched = false;
+  int _offerId = 0;
+  int _offerIndex = 0;
+  DateTime _offerMoved = clock.now();
+  List<SameStream> _offer = const [];
+  final Map<String, bool> _alive = {};
+  final Map<String, DateTime> _hung = {};
+  List<Channel>? _allStreams;
   int _autoBufferSec = 20;
   final List<DateTime> _rebufferTimes = [];
   final FocusNode _focusNode = FocusNode();
@@ -262,6 +287,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _watchdog = Timer.periodic(const Duration(milliseconds: 500), (_) {
       _trackArchive();
       _checkAlive();
+      _watchStuck();
     });
     _resetInactivityTimer();
     _markActiveChannel();
@@ -278,6 +304,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   @override
   void didHaveMemoryPressure() {
     clearEpgMemoryCache();
+    _allStreams = null; // read from the database again if a channel hangs
   }
 
   // Remembers the channel currently being watched so "Resume playback" can
@@ -294,15 +321,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     if (widget.playlist != null || !_isLive) return;
     try {
       final list = await Sql.getLivestreams([_ch.sourceId]);
-      final s = widget.settings;
       // Never zap into hidden or parental-locked categories (keep the channel
       // currently being watched regardless).
-      list.removeWhere(
-        (c) =>
-            c.id != _ch.id &&
-            (s.hiddenCategories.contains(c.group) ||
-                (s.categoryPins[c.group]?.isNotEmpty ?? false)),
-      );
+      list.removeWhere((c) => c.id != _ch.id && !_mayWatch(c));
       if (!mounted || list.length < 2) return;
       var idx = list.indexWhere((c) => c.id == _ch.id);
       if (idx < 0) idx = 0;
@@ -311,6 +332,13 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         _index = idx;
       });
     } catch (_) {}
+  }
+
+  // Not in a category that is hidden or locked with a PIN.
+  bool _mayWatch(Channel c) {
+    final s = widget.settings;
+    return !s.hiddenCategories.contains(c.group) &&
+        !(s.categoryPins[c.group]?.isNotEmpty ?? false);
   }
 
   // Loads the currently-airing programme title for the live channel. Shown in
@@ -353,6 +381,31 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
   // exactly when the viewer wants to get away from it.
   void _zap(int delta) {
     if (!_isLive || _playlist.length < 2) return;
+    _changeChannel(() {
+      _index = (_index + delta) % _playlist.length;
+      if (_index < 0) _index += _playlist.length;
+    });
+    _resetInactivityTimer();
+    // One press switches at once. When the key is pressed again and again, the
+    // channels in between are skipped instead of being loaded one by one.
+    final now = clock.now();
+    final last = _lastZap;
+    _lastZap = now;
+    if (last != null && now.difference(last) < _zapSettle) {
+      _zapTimer = Timer(_zapSettle, _openZapped);
+    } else {
+      _openZapped();
+    }
+  }
+
+  // Leaves the current channel for the one [pick] puts under the cursor. The
+  // caller then loads it with [_openZapped].
+  void _changeChannel(VoidCallback pick) {
+    _zapTimer?.cancel();
+    _zapTimer = null;
+    _stuckSince = null;
+    _offerDismissed = false;
+    _closeOffer();
     _session++; // invalidate any reconnect still in flight for the old channel
     _cancelRetry();
     _clearLost();
@@ -362,8 +415,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _userPaused = false;
     _reconnectAttempts = 0;
     setState(() {
-      _index = (_index + delta) % _playlist.length;
-      if (_index < 0) _index += _playlist.length;
+      pick();
       _archiveMode = false;
       _currentProgram = null;
       _archiveStartEpoch = null;
@@ -381,20 +433,147 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _aspectIdx = 0;
     });
     _toast(_ch.name);
-    _resetInactivityTimer();
     _loadLiveProgram();
-    // One press switches at once. When the key is pressed again and again, the
-    // channels in between are skipped instead of being loaded one by one.
-    final now = clock.now();
-    final last = _lastZap;
-    _lastZap = now;
-    _zapTimer?.cancel();
-    _zapTimer = null;
-    if (last != null && now.difference(last) < _zapSettle) {
-      _zapTimer = Timer(_zapSettle, _openZapped);
-    } else {
-      _openZapped();
+  }
+
+  // Nothing to see but the spinner.
+  bool get _waiting => _controller == null || _buffering || _loading || _lost;
+
+  // The spinner has been up for three seconds: offer the channel's other
+  // streams. As soon as the picture moves, the offer is gone.
+  void _watchStuck() {
+    final stuck =
+        _isLive &&
+        !_archiveMode &&
+        !_userPaused &&
+        !_backgrounded &&
+        !exiting &&
+        _dataSource != null &&
+        _waiting;
+    if (!stuck) {
+      _stuckSince = null;
+      _offerDismissed = false;
+      _closeOffer();
+      return;
     }
+    final since = _stuckSince ??= clock.now();
+    if (_offerDismissed) return;
+    if (_offering) {
+      _autoSwitch();
+    } else if (clock.now().difference(since) >= _offerAfter) {
+      _makeOffer();
+    }
+  }
+
+  void _closeOffer() {
+    if (!_offering) return;
+    _offering = false;
+    _offerId++; // checks still under way are for nothing
+    if (_offer.isNotEmpty && mounted) setState(() => _offer = const []);
+  }
+
+  Future<void> _makeOffer() async {
+    final id = ++_offerId;
+    _offering = true;
+    final all = _allStreams ??= await _loadAllStreams();
+    final found = await sameChannelStreams(_ch, all, allowed: _mayWatch);
+    if (!mounted || id != _offerId || found.isEmpty) return;
+    final fresh = <SameStream>[], hung = <SameStream>[];
+    for (final s in found) {
+      (_hungLately(s.channel) ? hung : fresh).add(s);
+    }
+    if (_controlsVisible) _hideControls(); // the remote now works the tiles
+    setState(() {
+      _alive.clear();
+      _offer = [...fresh, ...hung];
+      _offerIndex = 0;
+      _offerTouched = false;
+      _offerMoved = clock.now();
+    });
+    await _checkOffer(id);
+  }
+
+  Future<List<Channel>> _loadAllStreams() async {
+    try {
+      final enabled = await Sql.getEnabledSourcesMinimal();
+      return await Sql.getLivestreams(
+        {_ch.sourceId, for (final s in enabled) s.id}.toList(),
+      );
+    } catch (_) {
+      return _playlist;
+    }
+  }
+
+  bool _hungLately(Channel c) {
+    final at = _hung[c.url];
+    return at != null && clock.now().difference(at) < _hungFor;
+  }
+
+  // Finds out which of the offered streams give video, two at a time so as not
+  // to load the box or the line, and again every ten seconds while the channel
+  // still hangs.
+  Future<void> _checkOffer(int id) async {
+    bool current() => mounted && id == _offerId;
+    while (current()) {
+      final queue = [..._offer];
+      Future<void> worker() async {
+        while (queue.isNotEmpty && current()) {
+          final c = queue.removeAt(0).channel;
+          final host = Uri.tryParse(c.url!)?.host ?? '';
+          // A proxy on this very box would have to start the channel for it.
+          if (host == 'localhost' || host.startsWith('127.')) continue;
+          final headers = await _channelHeaders(c);
+          final ok = await widget.checkStream(c.url!, headers: headers);
+          if (!current()) return;
+          setState(() {
+            _alive[c.url!] = ok;
+            // Until the viewer has chosen, a live stream is one press away.
+            if (ok && !_offerTouched && !_offerAlive(_offerIndex)) {
+              _offerIndex = _offer.indexWhere((s) => s.channel.url == c.url);
+              _offerMoved = clock.now();
+            }
+          });
+          _autoSwitch();
+        }
+      }
+
+      await Future.wait([worker(), worker()]);
+      await Future<void>.delayed(_offerRecheck);
+    }
+  }
+
+  bool _offerAlive(int i) =>
+      i < _offer.length && _alive[_offer[i].channel.url] == true;
+
+  // If the viewer wants it so: straight to the first stream that works, but
+  // only of this very channel, and only when nothing comes in at all — a slow
+  // line would gain nothing from starting anew.
+  void _autoSwitch() {
+    if (!widget.settings.autoSwitchStream || _offerTouched) return;
+    if (!_lost && clock.now().difference(_lastData) < _offerAfter) return;
+    for (var i = 0; i < _offer.length; i++) {
+      final s = _offer[i];
+      if (s.exact && _offerAlive(i) && !_hungLately(s.channel)) {
+        _openStream(s.channel);
+        return;
+      }
+    }
+  }
+
+  // Takes the hanging stream's place in the list, so that up/down go on to the
+  // same neighbours as before.
+  void _openStream(Channel c) {
+    _hung[_ch.url ?? ''] = clock.now();
+    _changeChannel(() => _playlist = [..._playlist]..[_index] = c);
+    _openZapped();
+  }
+
+  void _pickOffered() {
+    if (_offer.isEmpty ||
+        clock.now().difference(_offerMoved) < _offerSettle) {
+      return;
+    }
+    _openStream(_offer[_offerIndex].channel);
   }
 
   Future<void> _openZapped() async {
@@ -1101,10 +1280,10 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     isUtc: true,
   ).add(_archiveClockLead);
 
-  Future<Map<String, String>> _channelHeaders() async {
+  Future<Map<String, String>> _channelHeaders([Channel? of]) async {
     final ChannelHttpHeaders? headers;
     try {
-      headers = await Sql.getChannelHeaders(_ch.id!);
+      headers = await Sql.getChannelHeaders((of ?? _ch).id!);
     } catch (_) {
       return const {}; // better to try without them than not to play at all
     }
@@ -1578,6 +1757,21 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
       _zap(up ? -1 : 1);
       return KeyEventResult.handled;
     }
+    if (_offer.isNotEmpty && !_controlsVisible) {
+      if (k == LogicalKeyboardKey.arrowLeft ||
+          k == LogicalKeyboardKey.arrowRight) {
+        final step = k == LogicalKeyboardKey.arrowLeft ? -1 : 1;
+        setState(() {
+          _offerTouched = true;
+          _offerIndex = (_offerIndex + step).clamp(0, _offer.length - 1);
+        });
+        return KeyEventResult.handled;
+      }
+      if (k == LogicalKeyboardKey.select || k == LogicalKeyboardKey.enter) {
+        if (event is KeyDownEvent) _pickOffered();
+        return KeyEventResult.handled;
+      }
+    }
     if (!_controlsVisible) {
       if (k == LogicalKeyboardKey.select ||
           k == LogicalKeyboardKey.enter ||
@@ -1627,6 +1821,9 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
         if (didPop) return;
         if (_controlsVisible) {
           _hideControls();
+        } else if (_offer.isNotEmpty) {
+          _offerDismissed = true;
+          _closeOffer();
         } else {
           onExit();
         }
@@ -1645,7 +1842,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
               children: [
                 Container(color: Colors.black),
                 if (_controller != null) BetterPlayer(controller: _controller!),
-                if (_controller == null || _buffering || _loading || _lost)
+                if (_waiting)
                   Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -1664,6 +1861,7 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
                             ),
                           ),
                         ],
+                        if (_offer.isNotEmpty) _buildOffer(context),
                       ],
                     ),
                   ),
@@ -1672,6 +1870,46 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildOffer(BuildContext context) {
+    final s = S.of(context);
+    final noneAlive = _offer.every((o) => _alive[o.channel.url] == false);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(32, 20, 32, 0),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            noneAlive ? s.otherStreamsDead : s.otherStreams,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              shadows: [Shadow(color: Colors.black, blurRadius: 6)],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              for (final (i, o) in _offer.indexed)
+                _StreamTile(
+                  name: o.channel.name,
+                  alive: _alive[o.channel.url],
+                  selected: i == _offerIndex,
+                  onTap: () {
+                    _resetInactivityTimer();
+                    _openStream(o.channel);
+                  },
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -2081,6 +2319,63 @@ class _PlayerState extends State<Player> with WidgetsBindingObserver {
     _controller?.removeEventsListener(_onEvent); // dispose() pauses it first
     _controller?.dispose(forceDispose: true);
     super.dispose();
+  }
+}
+
+/// One of the channel's other streams. A green dot: it gives video. Dimmed: it
+/// doesn't. A grey ring: not known (yet).
+class _StreamTile extends StatelessWidget {
+  final String name;
+  final bool? alive;
+  final bool selected;
+  final VoidCallback onTap;
+  const _StreamTile({
+    required this.name,
+    required this.alive,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.75),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected ? Colors.white : Colors.white24,
+            width: 2.5,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              key: alive == true ? ValueKey('alive $name') : null,
+              width: 11,
+              height: 11,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: alive == true ? Colors.greenAccent.shade400 : null,
+                border: alive == true ? null : Border.all(color: Colors.white38),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              name,
+              style: TextStyle(
+                color: alive == false ? Colors.white54 : Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

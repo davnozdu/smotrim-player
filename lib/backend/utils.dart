@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/epg.dart';
 import 'package:open_tv/backend/m3u.dart';
 import 'package:open_tv/backend/sql.dart';
@@ -27,6 +29,7 @@ class Utils {
   static Future<void> refreshSource(Source source) async {
     refreshedSeries.clear();
     await processSource(source, true);
+    if (PortalSync.isOurs(source.url)) unawaited(PortalSync.refresh());
   }
 
   static Future<void> processSource(Source source, [bool wipe = false]) async {

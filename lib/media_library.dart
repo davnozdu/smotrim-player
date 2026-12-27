@@ -2,9 +2,9 @@ import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:open_tv/backend/logo_cache.dart';
 import 'package:open_tv/backend/media_portal.dart';
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/l10n/strings.dart';
@@ -146,6 +146,21 @@ class _MediaLibraryState extends State<MediaLibrary> {
     _load(next);
   }
 
+  // The key was turned down: perhaps a new one is waiting on our server.
+  Future<void> _renewKey() async {
+    setState(() {
+      _error = null;
+      _loading = true;
+      _ready = false;
+    });
+    if (widget.portal == null) {
+      await PortalSync.refresh();
+      if (!mounted) return;
+      _portal?.close();
+    }
+    await _start();
+  }
+
   void _retry() {
     if (_categories.isEmpty) {
       _loadMenu();
@@ -154,21 +169,6 @@ class _MediaLibraryState extends State<MediaLibrary> {
     } else {
       _more();
     }
-  }
-
-  Future<void> _askKey() async {
-    final portal = await showDialog<MediaPortal>(
-      context: context,
-      builder: (_) => const _KeyDialog(),
-    );
-    if (portal == null || !mounted) return;
-    _portal?.close();
-    setState(() {
-      _portal = portal;
-      _categories = const [];
-      _items.clear();
-    });
-    await _loadMenu();
   }
 
   Future<void> _askSearch() async {
@@ -258,10 +258,10 @@ class _MediaLibraryState extends State<MediaLibrary> {
             ? const Center(child: CircularProgressIndicator())
             : _portal == null
             ? _Message(
-                icon: Icons.vpn_key_outlined,
-                text: s.mediaNoKey,
-                action: s.mediaEnterKey,
-                onAction: _askKey,
+                icon: Icons.lock_outline,
+                text: s.mediaRefused,
+                action: s.mediaRetry,
+                onAction: _renewKey,
               )
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -306,11 +306,6 @@ class _MediaLibraryState extends State<MediaLibrary> {
               autofocus: i == 0,
               onTap: () => _pickCategory(i),
             ),
-          _Chip(
-            icon: Icons.vpn_key_outlined,
-            label: s.mediaKey,
-            onTap: _askKey,
-          ),
         ],
       ),
     );
@@ -325,8 +320,8 @@ class _MediaLibraryState extends State<MediaLibrary> {
         return _Message(
           icon: refused ? Icons.lock_outline : Icons.cloud_off,
           text: refused ? s.mediaRefused : s.mediaUnavailable,
-          action: refused ? s.mediaEnterKey : s.mediaRetry,
-          onAction: refused ? _askKey : _retry,
+          action: s.mediaRetry,
+          onAction: refused ? _renewKey : _retry,
         );
       }
       return Center(child: Text(s.mediaNothing));
@@ -780,118 +775,6 @@ class _Message extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-/// Asks for the provider's line and checks it with the portal before saving.
-class _KeyDialog extends StatefulWidget {
-  const _KeyDialog();
-
-  @override
-  State<_KeyDialog> createState() => _KeyDialogState();
-}
-
-class _KeyDialogState extends State<_KeyDialog> {
-  final _text = TextEditingController();
-  String? _problem;
-  bool _checking = false;
-
-  @override
-  void initState() {
-    super.initState();
-    Sql.getSetting(MediaPortal.settingKey).then((v) {
-      if (mounted && _text.text.isEmpty) _text.text = v ?? '';
-    }, onError: (_) {});
-  }
-
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    final s = S.of(context);
-    final line = _text.text.trim();
-    final portal = MediaPortal.parse(line);
-    if (portal == null) {
-      setState(() => _problem = s.mediaKeyFormat);
-      return;
-    }
-    setState(() {
-      _checking = true;
-      _problem = null;
-    });
-    String? problem;
-    try {
-      await portal.menu();
-      await Sql.setSetting(MediaPortal.settingKey, line);
-    } on PortalException catch (e) {
-      problem = e.refused ? s.mediaRefused : s.mediaUnavailable;
-    } catch (_) {
-      problem = s.mediaUnavailable;
-    }
-    if (problem != null || !mounted) portal.close();
-    if (!mounted) return;
-    if (problem == null) {
-      Navigator.of(context).pop(portal);
-      return;
-    }
-    setState(() {
-      _checking = false;
-      _problem = problem;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final s = S.of(context);
-    return AlertDialog(
-      title: Text(s.mediaEnterKey),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(s.mediaKeyHelp),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _text,
-              autofocus: true,
-              enabled: !_checking,
-              keyboardType: TextInputType.url,
-              autocorrect: false,
-              enableSuggestions: false,
-              inputFormatters: [
-                FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
-              ],
-              decoration: InputDecoration(
-                hintText: 'portal::[key:…]http://…/api/v1/',
-                errorText: _problem,
-                errorMaxLines: 3,
-              ),
-              onSubmitted: (_) => _submit(),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(s.cancel),
-        ),
-        TextButton(
-          onPressed: _checking ? null : _submit,
-          child: _checking
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : Text(s.save),
-        ),
-      ],
     );
   }
 }
