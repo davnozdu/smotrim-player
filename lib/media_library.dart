@@ -169,55 +169,6 @@ class _MediaLibraryState extends State<MediaLibrary> {
     await _start();
   }
 
-  Future<void> _enterKey() async {
-    final s = S.of(context);
-    final controller = TextEditingController();
-    final text = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(s.mediaEnterKey),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          autocorrect: false,
-          enableSuggestions: false,
-          keyboardType: TextInputType.url,
-          textInputAction: TextInputAction.done,
-          decoration: const InputDecoration(hintText: 'portal::[key:…]http://…'),
-          onSubmitted: (v) => Navigator.of(ctx).pop(v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(s.cancel),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text),
-            child: Text(s.ok),
-          ),
-        ],
-      ),
-    );
-    if (text == null || !mounted) return;
-    var good = false;
-    try {
-      good = await PortalSync.enter(text);
-    } catch (_) {}
-    if (!mounted) return;
-    if (!good) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(s.mediaBadKey)),
-      );
-      return;
-    }
-    setState(() {
-      _error = null;
-      _ready = false;
-    });
-    _portal?.close();
-    await _start();
-  }
-
   void _retry() {
     if (_categories.isEmpty) {
       _loadMenu();
@@ -319,8 +270,6 @@ class _MediaLibraryState extends State<MediaLibrary> {
                 text: s.mediaNoKey,
                 action: s.mediaRetry,
                 onAction: _renewKey,
-                other: s.mediaEnterKey,
-                onOther: _enterKey,
               )
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -381,8 +330,6 @@ class _MediaLibraryState extends State<MediaLibrary> {
           text: refused ? s.mediaRefused : s.mediaUnavailable,
           action: s.mediaRetry,
           onAction: refused ? _renewKey : _retry,
-          other: refused ? s.mediaEnterKey : null,
-          onOther: _enterKey,
         );
       }
       return Center(child: Text(s.mediaNothing));
@@ -806,15 +753,11 @@ class _Message extends StatelessWidget {
   final String text;
   final String action;
   final VoidCallback onAction;
-  final String? other;
-  final VoidCallback? onOther;
   const _Message({
     required this.icon,
     required this.text,
     required this.action,
     required this.onAction,
-    this.other,
-    this.onOther,
   });
 
   @override
@@ -837,10 +780,6 @@ class _Message extends StatelessWidget {
               onPressed: onAction,
               child: Text(action),
             ),
-            if (other != null) ...[
-              const SizedBox(height: 12),
-              TextButton(onPressed: onOther, child: Text(other!)),
-            ],
           ],
         ),
       ),

@@ -830,12 +830,6 @@ class S {
     'Обратитесь к дилеру для активации',
     'Зверніться до дилера для активації',
   );
-  String get mediaEnterKey => _t('Enter key', 'Ввести ключ', 'Ввести ключ');
-  String get mediaBadKey => _t(
-    'This is not a film library key',
-    'Это не похоже на ключ медиатеки',
-    'Це не схоже на ключ медіатеки',
-  );
   String get mediaRefused => _t(
     'The film library is not available for your subscription. Contact support.',
     'Медиатека недоступна для вашей подписки. Обратитесь в поддержку.',

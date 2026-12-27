@@ -133,16 +133,6 @@ void main() {
     }
     expect(find.text('Contact your dealer for activation'), findsOneWidget);
     expect(find.text('Try again'), findsOneWidget);
-
-    // A key can be typed in on the spot; nonsense is not taken for one.
-    await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await t.pump();
-    await t.sendKeyEvent(LogicalKeyboardKey.enter);
-    await t.pump(const Duration(milliseconds: 500));
-    await t.enterText(find.byType(TextField), 'abc');
-    await t.testTextInput.receiveAction(TextInputAction.done);
-    await t.pump(const Duration(milliseconds: 500));
-    expect(find.text('This is not a film library key'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 }

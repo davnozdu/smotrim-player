@@ -57,18 +57,8 @@ class PortalSync {
     try {
       final line = fromPlaylist(playlist);
       await Sql.setSetting(MediaPortal.settingKey, line);
-      available.value = await MediaPortal.saved() != null;
+      available.value = line != null;
     } catch (_) {}
-  }
-
-  /// Keeps a key typed in on this device; an empty one takes it back. False
-  /// when it makes no sense.
-  static Future<bool> enter(String text) async {
-    final line = text.trim();
-    if (line.isNotEmpty && MediaPortal.parse(line) == null) return false;
-    await Sql.setSetting(MediaPortal.manualKey, line.isEmpty ? null : line);
-    available.value = await MediaPortal.saved() != null;
-    return true;
   }
 
   /// Asks our server for the current key. Only the beginning of the playlist is
