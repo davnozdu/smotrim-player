@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:http/http.dart' as http;
 import 'package:open_tv/backend/identity_service.dart';
+import 'package:open_tv/backend/login_lock.dart';
 import 'package:open_tv/backend/m3u.dart';
 import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/sql.dart';
@@ -16,14 +16,20 @@ enum RestoreError { invalidInput, badCredentials, throttled, server, network, ba
 
 class RestoreException implements Exception {
   final RestoreError code;
-  RestoreException(this.code);
+
+  /// How long this device has to wait after too many wrong PINs.
+  final Duration? wait;
+  RestoreException(this.code, [this.wait]);
   @override
   String toString() => 'RestoreException($code)';
 }
 
-/// Localized text for a [RestoreError].
-String restoreErrorText(S s, RestoreError code) {
-  switch (code) {
+/// Localized text for a [RestoreException].
+String restoreErrorText(S s, RestoreException e) {
+  if (e.wait case final wait?) {
+    return s.restoreErrWait((wait.inSeconds / 60).ceil());
+  }
+  switch (e.code) {
     case RestoreError.invalidInput:
       return s.restoreInvalidInput;
     case RestoreError.badCredentials:
@@ -51,8 +57,9 @@ String restoreErrorText(S s, RestoreError code) {
 ///
 /// An endpoint that is unreachable, not deployed (404) or otherwise not
 /// returning a real M3U is skipped and the next one is tried. Definitive
-/// answers from a working endpoint — 400 (bad input), 403 (wrong id/pin),
-/// 429 (throttled) — stop the search immediately and map to a clear error.
+/// answers from a working endpoint — 400 (bad input), 403 (wrong id/pin, in our
+/// own words: the hosting has a 403 of its own), 429 (throttled) — stop the
+/// search immediately and map to a clear error.
 class RestoreService {
   // Ordered by preference. Both hit the same subscribers database.
   static const endpoints = [
@@ -68,8 +75,12 @@ class RestoreService {
       '&pin=${Uri.encodeQueryComponent(pin)}';
 
   static Future<void> restore(String id, String pin) async {
+    if (await LoginLock.left() case final wait?) {
+      throw RestoreException(RestoreError.throttled, wait);
+    }
+
     // 1) Fetch the playlist, trying each endpoint until one returns a real M3U.
-    final client = http.Client();
+    final client = PortalSync.client();
     String? body;
     String? usedUrl;
     // Remembered when an endpoint fails "softly" (network/blocked/not-deployed)
@@ -96,12 +107,15 @@ class RestoreService {
               break;
             case 400:
               throw RestoreException(RestoreError.invalidInput);
-            case 403:
-              throw RestoreException(RestoreError.badCredentials);
+            case 403 when resp.body.trim() == PortalSync.denied:
+              final wait = await LoginLock.wrong();
+              throw wait == null
+                  ? RestoreException(RestoreError.badCredentials)
+                  : RestoreException(RestoreError.throttled, wait);
             case 429:
               throw RestoreException(RestoreError.throttled);
             default:
-              // 401 (anti-bot "Token required"), 404 (not deployed), 5xx, …
+              // 401 and 403 (anti-bot), 404 (not deployed), 5xx, …
               softError = RestoreError.server;
           }
         } on RestoreException {
@@ -118,6 +132,7 @@ class RestoreService {
     if (body == null || usedUrl == null) {
       throw RestoreException(softError);
     }
+    await LoginLock.right();
 
     // 2) Trim any leading junk before the first #EXTM3U (BOM, blank lines).
     final idx = body.indexOf('#EXTM3U');
@@ -144,8 +159,8 @@ class RestoreService {
     await Sql.activateOnlySource(sourceName);
     await IdentityService.save(id, pin);
 
-    // 5) The film library, if this subscriber has one. Comes last and cannot
-    //    fail: the playlist is in place whatever happens to it.
-    await PortalSync.remember(body);
+    // 5) The subscriber's pass, and the film library if there is one. Comes last
+    //    and cannot fail: the playlist is in place whatever happens to it.
+    await PortalSync.accepted(body);
   }
 }

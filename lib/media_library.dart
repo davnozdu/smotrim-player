@@ -47,7 +47,7 @@ class _MediaLibraryState extends State<MediaLibrary> {
   PortalItem? _year;
   bool _showRecent = false;
   // Without a key: one of ours whose subscription lacks it, or a stranger.
-  bool _subscriber = true;
+  Subscription _status = Subscription.active;
   String _query = '';
 
   final List<PortalItem> _items = [];
@@ -72,26 +72,33 @@ class _MediaLibraryState extends State<MediaLibrary> {
     super.dispose();
   }
 
+  MediaPortal? _key;
+  Future<Subscription> _readKey() async {
+    try {
+      _key = await MediaPortal.saved();
+    } catch (_) {}
+    return Subscriber.status();
+  }
+
   Future<void> _start() async {
     var portal = widget.portal;
+    var status = Subscription.active;
     if (portal == null) {
-      try {
-        portal = await MediaPortal.saved();
-        if (portal == null) {
-          // The key may have been given out a minute ago.
-          await PortalSync.refresh().timeout(
-            const Duration(seconds: 5),
-            onTimeout: () {},
-          );
-          portal = await MediaPortal.saved();
-        }
-      } catch (_) {}
+      status = await _readKey();
+      if (_key == null || status != Subscription.active) {
+        // The key may have been given out, or the bill paid, a minute ago.
+        await PortalSync.refresh().timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {},
+        );
+        status = await _readKey();
+      }
+      if (status == Subscription.active) portal = _key;
     }
-    final subscriber = portal != null || await Subscriber.isOne();
     if (!mounted) return;
     setState(() {
       _portal = portal;
-      _subscriber = subscriber;
+      _status = status;
       _ready = true;
     });
     if (portal != null) await _loadMenu();
@@ -345,8 +352,8 @@ class _MediaLibraryState extends State<MediaLibrary> {
       body: SafeArea(
         child: !_ready
             ? const Center(child: CircularProgressIndicator())
-            : _portal == null && !_subscriber
-            ? const LibraryOffer()
+            : _status != Subscription.active
+            ? LibraryOffer(lapsed: _status == Subscription.lapsed)
             : _portal == null
             ? _Message(
                 icon: Icons.lock_outline,

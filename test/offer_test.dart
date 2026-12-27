@@ -9,6 +9,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:open_tv/backend/db_factory.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:open_tv/backend/media_portal.dart';
+import 'package:open_tv/backend/portal_sync.dart';
+import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/backend/subscriber.dart';
 import 'package:open_tv/main.dart';
 import 'package:open_tv/media_library.dart';
@@ -59,9 +64,29 @@ void main() {
     }
   }
 
+  const denied = 'Access denied';
+  final asked = <String>[];
+  // What our servers say to whoever asks, by host.
+  void servers(http.Response Function(Uri) answer) {
+    asked.clear();
+    PortalSync.client = () => MockClient((r) async {
+      asked.add(r.url.host);
+      return answer(r.url);
+    });
+  }
+
+  http.Response yes(Uri _) => http.Response('#EXTM3U\n#EXTINF:-1,x\n', 200);
+  http.Response no(Uri _) => http.Response(denied, 403);
+  http.Response dead(Uri _) => throw const SocketException('no line');
+
+  final day = DateTime(2026, 12, 27, 20);
+  Future<T> after<T>(int days, Future<T> Function() f) =>
+      withClock(Clock.fixed(day.add(Duration(days: days))), f);
+
   group('who sees the offer', () {
     test('nobody on the first start', () async {
       await playlists([]);
+      expect(await Subscriber.status(), Subscription.unknown);
       expect(await Subscriber.seesOffers(), isFalse);
     });
 
@@ -71,12 +96,13 @@ void main() {
         [null], // from a file
         ['/storage/list.m3u', foreign],
         ['http://smotrim.cz.example/playlist.php?id=1&pin=2'],
+        ['https://tv.smotrim.cz.example/playlist.php?id=1&pin=2'],
         ['http://example/?next=https://tv.smotrim.cz/playlist.php'],
         ['not an address at all %%'],
       ]) {
         await playlists(urls);
+        expect(await Subscriber.status(), Subscription.none, reason: '$urls');
         expect(await Subscriber.seesOffers(), isTrue, reason: '$urls');
-        expect(await Subscriber.isOne(), isFalse);
       }
     });
 
@@ -87,12 +113,11 @@ void main() {
         [foreign, ours], // with a playlist of their own besides
         [ours, null, foreign],
       ]) {
-        await playlists(urls);
-        expect(await Subscriber.seesOffers(), isFalse, reason: '$urls');
-        expect(await Subscriber.isOne(), isTrue);
-        // Even while another playlist is the one in use.
-        await playlists(urls, enabled: false);
-        expect(await Subscriber.seesOffers(), isFalse, reason: '$urls');
+        for (final enabled in [true, false]) {
+          await playlists(urls, enabled: enabled);
+          expect(await Subscriber.status(), Subscription.active);
+          expect(await Subscriber.seesOffers(), isFalse, reason: '$urls');
+        }
       }
     });
 
@@ -100,13 +125,106 @@ void main() {
       final db = await DbFactory.db;
       await db.execute('ALTER TABLE sources RENAME TO gone');
       expect(await Subscriber.seesOffers(), isFalse);
-      expect(await Subscriber.isOne(), isTrue);
+      expect(await Subscriber.status(), Subscription.active);
       await db.execute('ALTER TABLE gone RENAME TO sources');
     });
   });
 
+  group('the pass', () {
+    tearDown(() => PortalSync.client = http.Client.new);
+
+    test('lasts thirty days without a word from our server', () async {
+      await playlists([ours]);
+      servers(yes);
+      await after(0, PortalSync.refresh);
+      servers(dead);
+      await after(29, PortalSync.refresh);
+      expect(await after(29, Subscriber.status), Subscription.active);
+      await after(31, PortalSync.refresh);
+      expect(await after(31, Subscriber.status), Subscription.lapsed);
+      expect(await after(31, Subscriber.seesOffers), isTrue);
+    });
+
+    test('is renewed by every answer', () async {
+      await playlists([ours]);
+      servers(yes);
+      for (final d in [0, 25, 50, 75]) {
+        await after(d, PortalSync.refresh);
+      }
+      expect(await after(100, Subscriber.status), Subscription.active);
+    });
+
+    test('is taken away the moment our server says no', () async {
+      await playlists([ours, foreign]);
+      servers(yes);
+      await after(0, PortalSync.refresh);
+      await Sql.setSetting(
+        MediaPortal.settingKey,
+        'portal::[key:abc]http://p.example/',
+      );
+      servers(no);
+      await after(1, PortalSync.refresh);
+      expect(await after(1, Subscriber.status), Subscription.lapsed);
+      expect(await after(1, Subscriber.seesOffers), isTrue);
+      expect(await MediaPortal.saved(), isNull); // the library goes with it
+      expect(asked, hasLength(1)); // a no is a no, the mirror isn't asked
+      // Paid for again.
+      servers(yes);
+      await after(2, PortalSync.refresh);
+      expect(await after(2, Subscriber.status), Subscription.active);
+    });
+
+    test('a dead server is not a no: the mirror answers for it', () async {
+      await playlists([ours]);
+      servers((u) => u.host.startsWith('tv.') ? dead(u) : yes(u));
+      await after(0, PortalSync.refresh);
+      expect(asked, ['tv.smotrim.cz', 'api.smotrim.cz']);
+      expect(await after(29, Subscriber.status), Subscription.active);
+    });
+
+    test(
+      'those who logged in before this version get time to prove it',
+      () async {
+        await playlists([ours]);
+        expect(await after(0, Subscriber.status), Subscription.active);
+        expect(await after(29, Subscriber.status), Subscription.active);
+        expect(await after(31, Subscriber.status), Subscription.lapsed);
+      },
+    );
+
+    test('a made-up ID does not last', () async {
+      await playlists(['https://tv.smotrim.cz/playlist.php?id=1&pin=1']);
+      servers((_) => http.Response('Invalid id or pin', 400));
+      await PortalSync.refresh();
+      expect(await Subscriber.status(), Subscription.lapsed);
+    });
+
+    test('of two logins one is enough', () async {
+      await playlists([ours, backup.replaceAll('12345678', '87654321')]);
+      servers((u) => u.query.contains('87654321') ? yes(u) : no(u));
+      await PortalSync.refresh();
+      expect(await Subscriber.status(), Subscription.active);
+    });
+
+    test('at the start a lapsed one is asked about first', () async {
+      await playlists([ours]);
+      servers(no);
+      await PortalSync.refresh();
+      servers(yes); // paid meanwhile: no offer after that
+      expect(await PortalSync.offerAtStart(), isFalse);
+      servers(no);
+      await PortalSync.refresh();
+      expect(await PortalSync.offerAtStart(), isTrue);
+      // A valid pass doesn't hold up the start.
+      servers(yes);
+      await PortalSync.refresh();
+      asked.clear();
+      expect(await PortalSync.offerAtStart(), isFalse);
+      expect(asked, isEmpty);
+    });
+  });
+
   group('put off', () {
-    final day = DateTime(2026, 12, 27, 20);
     Future<bool> seesAfter(Duration time) =>
         withClock(Clock.fixed(day.add(time)), Subscriber.seesOffers);
 
@@ -249,7 +367,22 @@ void main() {
       expect(find.byType(RestoreLoginPage), findsOneWidget);
     });
 
+    testWidgets('offers renewal when the subscription is over', (t) async {
+      PortalSync.client = () => MockClient((_) async => no(Uri()));
+      addTearDown(() => PortalSync.client = http.Client.new);
+      await open(t, [ours]);
+      expect(find.byType(OfferPanel), findsOneWidget);
+      expect(
+        find.text('Your Smotrim.cz subscription is not active'),
+        findsOneWidget,
+      );
+      expect(find.text('Renew subscription'), findsOneWidget);
+      expect(find.text('Become a subscriber'), findsNothing);
+    });
+
     testWidgets('sends a subscriber to the dealer', (t) async {
+      PortalSync.client = () => MockClient((_) async => yes(Uri()));
+      addTearDown(() => PortalSync.client = http.Client.new);
       await open(t, [ours, foreign]);
       expect(find.byType(OfferPanel), findsNothing);
       expect(find.textContaining('dealer'), findsOneWidget);

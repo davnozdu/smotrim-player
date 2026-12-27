@@ -40,28 +40,12 @@ class _TvHomeState extends State<TvHome> {
   DateTime? _lastBackAt;
   String? _subscriberId;
   bool _hideId = false;
-  Timer? _portalTimer;
 
   @override
   void initState() {
     super.initState();
     PortalSync.load();
-    // After the start, so as not to hold up a channel that opens by itself; and
-    // now and then, because a box may keep the app running for weeks.
-    _portalTimer = Timer(const Duration(seconds: 8), () {
-      PortalSync.refresh();
-      _portalTimer = Timer.periodic(
-        const Duration(hours: 6),
-        (_) => PortalSync.refresh(),
-      );
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _init());
-  }
-
-  @override
-  void dispose() {
-    _portalTimer?.cancel();
-    super.dispose();
   }
 
   // Loads settings once, then runs identity init and the autostart/resume flow

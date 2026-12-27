@@ -314,6 +314,11 @@ class S {
     'Медиатека доступна по подписке Smotrim.cz',
     'Медіатека доступна за підпискою Smotrim.cz',
   );
+  String get offerLapsedTitle => _t(
+    'Your Smotrim.cz subscription is not active',
+    'Подписка Smotrim.cz не активна',
+    'Підписка Smotrim.cz не активна',
+  );
   String get offerChannels => _t(
     'More than 4000 channels in Russian, Ukrainian and other languages',
     'Больше 4000 каналов на русском, украинском и других языках',
@@ -871,6 +876,11 @@ class S {
     'Too many attempts. Try again later',
     'Слишком много попыток. Попробуйте позже',
     'Забагато спроб. Спробуйте пізніше',
+  );
+  String restoreErrWait(int minutes) => _t(
+    'Too many wrong attempts. Try again in $minutes min',
+    'Слишком много неверных попыток. Попробуйте через $minutes мин',
+    'Забагато невірних спроб. Спробуйте через $minutes хв',
   );
   String get restoreErrServer => _t(
     'Server is unavailable. Try again later',

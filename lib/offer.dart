@@ -184,21 +184,23 @@ class OfferPanel extends StatelessWidget {
 
 /// In place of the film library for those who are not our subscribers.
 class LibraryOffer extends StatelessWidget {
-  const LibraryOffer({super.key});
+  /// Had a subscription, and it is over.
+  final bool lapsed;
+  const LibraryOffer({super.key, required this.lapsed});
 
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
     return OfferPanel(
-      title: s.offerLibraryTitle,
+      title: lapsed ? s.offerLapsedTitle : s.offerLibraryTitle,
       buttons: [
         FilledButton.icon(
           autofocus: true,
           icon: const Icon(Icons.how_to_reg),
-          label: Text(s.becomeSubscriber),
+          label: Text(lapsed ? s.renewSubscription : s.becomeSubscriber),
           onPressed: () => showDialog(
             context: context,
-            builder: (_) => const SubscriptionDialog(becomeSubscriber: true),
+            builder: (_) => SubscriptionDialog(becomeSubscriber: !lapsed),
           ),
         ),
         OutlinedButton.icon(

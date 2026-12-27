@@ -82,13 +82,13 @@ class _RestorePlaylistPageState extends State<RestorePlaylistPage> {
       if (!mounted) return;
       context.loaderOverlay.hide();
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(restoreErrorText(s, ex.code))),
+        SnackBar(content: Text(restoreErrorText(s, ex))),
       );
     } catch (_) {
       if (!mounted) return;
       context.loaderOverlay.hide();
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(restoreErrorText(s, RestoreError.network))),
+        SnackBar(content: Text(s.restoreErrNetwork)),
       );
     }
   }
