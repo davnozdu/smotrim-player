@@ -71,29 +71,72 @@ void main() {
         }
       }
 
-      final head = await PortalSync.fetchHead(
+      final answer = await PortalSync.ask(
         'http://server/playlist.php',
         client: MockClient.streaming(
           (_, _) async => http.StreamedResponse(body(), 200),
         ),
       );
-      expect(PortalSync.fromPlaylist(head!), portal);
+      expect(PortalSync.fromPlaylist(answer.head!), portal);
+      expect(answer.refused, isFalse);
       expect(sent, lessThan(3));
     });
 
-    test('an error or a foreign page changes nothing', () async {
-      for (final resp in [
-        http.Response('', 403),
-        http.Response('', 500),
-        http.Response('<html>check your browser</html>', 200),
-      ]) {
-        expect(
-          await PortalSync.fetchHead(
-            'http://server/playlist.php',
-            client: MockClient((_) async => resp),
-          ),
-          isNull,
+    Future<({String? head, bool refused})> answered(http.Response r) =>
+        PortalSync.ask(
+          'http://server/playlist.php',
+          client: MockClient((_) async => r),
         );
+
+    test('an error or a foreign page says nothing', () async {
+      for (final r in [
+        http.Response('', 500),
+        http.Response('Too many attempts. Try again later.', 429),
+        http.Response('Upstream playlist unavailable', 502),
+        http.Response('<html>check your browser</html>', 200),
+        // Not our server speaking, but the hosting in front of it.
+        http.Response('<html>403 Forbidden</html>', 403),
+        http.Response('', 403),
+        http.Response('Token required', 401),
+      ]) {
+        final answer = await answered(r);
+        expect((answer.head, answer.refused), (null, false), reason: r.body);
+      }
+      final broken = await PortalSync.ask(
+        'http://server/playlist.php',
+        client: MockClient((_) async => throw Exception('no line')),
+      );
+      expect((broken.head, broken.refused), (null, false));
+    });
+
+    test('only our own words are a refusal', () async {
+      expect(
+        (await answered(http.Response('Access denied', 403))).refused,
+        isTrue,
+      );
+      expect(
+        (await answered(http.Response('Invalid id or pin', 400))).refused,
+        isTrue,
+      );
+    });
+
+    test('every address we ever gave out leads to our servers today', () {
+      const tv = 'https://tv.smotrim.cz/playlist.php?id=12345678&pin=123456';
+      const api = 'https://api.smotrim.cz/sub.php?id=12345678&pin=123456';
+      for (final (stored, asked) in [
+        (tv, [tv, api]),
+        (api, [api, tv]),
+        // Versions before 1.7.45: closed to players since.
+        (
+          'https://api.smotrim.cz/playlist.php?id=12345678&pin=123456',
+          [tv, api],
+        ),
+        ('http://tv.smotrim.cz/playlist.php?pin=123456&id=12345678', [tv, api]),
+        // Ours, but nobody's in particular.
+        ('https://tv.smotrim.cz/playlist.php', <String>[]),
+        ('https://tv.smotrim.cz/playlist.php?id=12345678', <String>[]),
+      ]) {
+        expect(PortalSync.addresses(stored), asked, reason: stored);
       }
     });
 

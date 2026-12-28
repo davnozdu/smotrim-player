@@ -49,8 +49,12 @@ class PortalSync {
     return MediaPortal.parse(line) == null ? null : line;
   }
 
-  static bool isOurs(String? url) =>
-      url != null && RestoreService.endpoints.any(url.startsWith);
+  static const _domain = 'smotrim.cz';
+
+  static bool isOurs(String? url) {
+    final host = Uri.tryParse(url ?? '')?.host.toLowerCase() ?? '';
+    return host == _domain || host.endsWith('.$_domain');
+  }
 
   /// Shows what is already known, without the network.
   static Future<void> load() async {
@@ -74,44 +78,98 @@ class PortalSync {
     await remember(playlist);
   }
 
+  static Timer? _timer;
+
+  /// Shows what is known, and asks after the start, so as not to hold up a
+  /// channel that opens by itself; and now and then, because a box may keep the
+  /// app running for weeks. This is also how those who logged in with a version
+  /// that had no library get their key.
+  static void start() {
+    load();
+    _timer?.cancel();
+    _timer = Timer(const Duration(seconds: 8), () {
+      refresh();
+      _timer = Timer.periodic(const Duration(hours: 6), (_) => refresh());
+    });
+  }
+
+  @visibleForTesting
+  static void stop() => _timer?.cancel();
+
   /// Asks our server for the current key. Only the beginning of the playlist is
   /// read, so it is cheap enough to do on every start. When the server cannot
   /// be reached or answers with something else, the known key stays.
   static Future<void> refresh() async {
     try {
-      final urls = [
+      final sources = [
         for (final s in await Sql.getSources())
-          if (isOurs(s.url)) s.url!,
+          if (isOurs(s.url)) s,
       ];
-      if (urls.isEmpty) {
+      if (sources.isEmpty) {
         // Not our subscriber (any more).
         await remember('');
         return;
       }
-      final head = await fetchHead(urls.first);
-      if (head != null) await accepted(head);
+      for (final source in sources) {
+        for (final address in addresses(source.url!)) {
+          final answer = await ask(address, client: client());
+          if (answer.refused) break;
+          if (answer.head case final head?) {
+            if (!RestoreService.endpoints.any(source.url!.startsWith)) {
+              source.url = address;
+              await Sql.updateSource(source);
+            }
+            return await accepted(head);
+          }
+        }
+      }
     } catch (_) {}
   }
 
-  /// The playlist up to its first channel; null unless it really is one.
+  /// Where to ask for the subscriber in [url]: the address itself, then our
+  /// other server. Versions before 1.7.45 stored one that is closed to players
+  /// now, so only the ID and the PIN are taken from such.
   @visibleForTesting
-  static Future<String?> fetchHead(String url, {http.Client? client}) async {
-    final c = client ?? PortalSync.client();
+  static List<String> addresses(String url) {
+    final query = Uri.parse(url).queryParameters;
+    final (id, pin) = (query['id'], query['pin']);
+    if (id == null || pin == null) return const [];
+    final all = [
+      for (final e in RestoreService.endpoints)
+        RestoreService.address(e, id, pin),
+    ];
+    return [...all.where((a) => a == url), ...all.where((a) => a != url)];
+  }
+
+  /// The playlist up to its first channel, if there is one. Refused only when
+  /// our own script says so: the hosting in front of it has errors of its own.
+  @visibleForTesting
+  static Future<({String? head, bool refused})> ask(
+    String url, {
+    required http.Client client,
+  }) async {
+    const nothing = (head: null, refused: false);
     try {
-      final resp = await c
+      final resp = await client
           .send(http.Request('GET', Uri.parse(url)))
           .timeout(_timeout);
-      if (resp.statusCode != 200) return null;
       final bytes = <int>[];
+      var text = '';
       await for (final chunk in resp.stream.timeout(_timeout)) {
         bytes.addAll(chunk);
-        final text = utf8.decode(bytes, allowMalformed: true);
+        text = utf8.decode(bytes, allowMalformed: true);
         if (text.contains('#EXTINF') || bytes.length >= _headBytes) break;
       }
-      final text = utf8.decode(bytes, allowMalformed: true);
-      return text.contains('#EXTM3U') ? text : null;
+      return switch ((resp.statusCode, text.trim())) {
+        (200, _) when text.contains('#EXTM3U') => (head: text, refused: false),
+        (403, denied) ||
+        (400, 'Invalid id or pin') => (head: null, refused: true),
+        _ => nothing,
+      };
+    } catch (_) {
+      return nothing;
     } finally {
-      c.close();
+      client.close();
     }
   }
 }

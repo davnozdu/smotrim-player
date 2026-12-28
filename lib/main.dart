@@ -7,6 +7,7 @@ import 'package:form_builder_validators/form_builder_validators.dart';
 import 'package:open_tv/l10n/app_lang.dart';
 import 'package:open_tv/l10n/strings.dart';
 import 'package:open_tv/backend/launch_bridge.dart';
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/settings_service.dart';
 import 'package:open_tv/backend/sql.dart';
 import 'package:open_tv/backend/subscriber.dart';
@@ -44,6 +45,8 @@ Future<void> main() async {
       isTV: isTV,
     ),
   );
+  // Here and not on the first page: a phone has another one than a TV.
+  PortalSync.start();
   if (Platform.isAndroid) {
     // Keep the native boot-receiver flag in sync with the stored setting.
     LaunchBridge.setAutostartEnabled(settings.autostartOnBoot);

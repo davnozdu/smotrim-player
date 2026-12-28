@@ -69,7 +69,7 @@ class RestoreService {
   // Stable source name so re-restoring updates the same playlist.
   static const sourceName = 'Smotrim CZ';
 
-  static String _url(String endpoint, String id, String pin) =>
+  static String address(String endpoint, String id, String pin) =>
       '$endpoint'
       '?id=${Uri.encodeQueryComponent(id)}'
       '&pin=${Uri.encodeQueryComponent(pin)}';
@@ -88,7 +88,7 @@ class RestoreService {
     RestoreError softError = RestoreError.network;
     try {
       for (final endpoint in endpoints) {
-        final url = _url(endpoint, id, pin);
+        final url = address(endpoint, id, pin);
         try {
           final resp = await client
               .get(Uri.parse(url))

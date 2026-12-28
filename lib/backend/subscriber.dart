@@ -1,3 +1,4 @@
+import 'package:open_tv/backend/portal_sync.dart';
 import 'package:open_tv/backend/sql.dart';
 
 /// Whether this is one of our subscribers. Every device makes up an ID and a
@@ -5,20 +6,13 @@ import 'package:open_tv/backend/sql.dart';
 /// PIN our server has confirmed by returning the playlist. Once is enough, and
 /// for good: whether the subscription still runs is not for the player to judge.
 class Subscriber {
-  static const _domain = 'smotrim.cz';
-
-  static bool _ours(String? url) {
-    final host = Uri.tryParse(url ?? '')?.host.toLowerCase() ?? '';
-    return host == _domain || host.endsWith('.$_domain');
-  }
-
   /// Known without the network. In doubt yes: a paying customer must never be
   /// taken for a stranger.
   static Future<bool> isOne() async {
     try {
       if (await Sql.getSetting(_confirmed) != null) return true;
       // Logged in with a version that didn't write it down.
-      return (await Sql.getSources()).any((s) => _ours(s.url));
+      return (await Sql.getSources()).any((s) => PortalSync.isOurs(s.url));
     } catch (_) {
       return true;
     }

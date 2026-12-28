@@ -899,8 +899,11 @@ class _SettingsState extends State<SettingsView> {
                     onTap: () async => await _showEpgUrlDialog(),
                   ),
                   // Also the way in on a phone, which has no tile menu.
-                  if (PortalSync.available.value)
-                    ListTile(
+                  ValueListenableBuilder(
+                    valueListenable: PortalSync.available,
+                    builder: (context, available, _) => !available
+                        ? const SizedBox.shrink()
+                        : ListTile(
                       leading: const Icon(Icons.movie_filter),
                       title: Text(s.mediaLibraryBeta),
                       subtitle: Text(s.mediaLibrarySub),
@@ -911,6 +914,7 @@ class _SettingsState extends State<SettingsView> {
                         ),
                       ),
                     ),
+                  ),
                   ListTile(
                     leading: const Icon(Icons.password),
                     title: Text(s.showPinCode),
